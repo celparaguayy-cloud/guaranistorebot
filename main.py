@@ -48,12 +48,50 @@
 #              stock_estado, descripcion_corta (opcional: stock numérico)
 #   - Conversaciones: contact_id, canal, mensaje_entrante
 # ============================================================
-import os, re, json, time, hmac, html, base64, hashlib, threading, contextvars, unicodedata, random, requests
+import os, re, json, time, hmac, html, base64, hashlib, threading, contextvars, unicodedata, random, atexit, logging, requests
 from datetime import datetime, timezone, timedelta
 from urllib.parse import urlparse, quote
 from fastapi import FastAPI, Request, Response, Header, Depends, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.concurrency import run_in_threadpool
+
+# ---------- ninguna clave en los logs ni en los avisos ----------
+# Cuando se corta internet, el error de requests trae la dirección completa: la de Gemini lleva ?key=… y la de
+# Telegram lleva el token del bot. Todo lo que se imprime (y lo que muestra el diagnóstico) pasa por acá.
+_RE_SECRETOS = [
+    (re.compile(r"([?&](?:key|access_token|apikey|api_key|token|clave)=)[^&\s'\"<>]+", re.I), r"\1***"),
+    (re.compile(r"\bAIza[0-9A-Za-z_\-]{20,}"), "***"),                       # Gemini / Google
+    (re.compile(r"(?<![0-9])\d{6,12}:[A-Za-z0-9_\-]{30,}"), "***"),            # token de bot de Telegram (también en /bot…)
+    (re.compile(r"\bEAA[0-9A-Za-z]{20,}"), "***"),                            # tokens de Meta
+    (re.compile(r"\bpat[0-9A-Za-z]{10,}\.[0-9a-f]{20,}"), "***"),             # Airtable
+    (re.compile(r"\bzmp_[0-9A-Za-z_\-]{6,}"), "***"),                         # Zappy
+]
+
+def _sin_secretos(s):
+    s = str(s)
+    for patron, cambio in _RE_SECRETOS: s = patron.sub(cambio, s)
+    for k in ("WAHA_API_KEY", "CLAVE_PANEL"):
+        v = globals().get(k) or ""
+        if len(v) >= 8: s = s.replace(v, "***")
+    return s
+
+_print_real = print
+def print(*args, **kw):          # noqa: A001 — todo print de este archivo sale sin claves
+    try: args = tuple(_sin_secretos(a) if isinstance(a, (str, Exception)) else a for a in args)
+    except Exception: pass
+    _print_real(*args, **kw)
+
+class _LogSinClaves(logging.Filter):
+    """El registro de visitas de uvicorn anota la dirección completa: «/api/panel/…?clave=…» quedaría en los logs."""
+    def filter(self, record):
+        try:
+            if isinstance(record.args, tuple):
+                record.args = tuple(_sin_secretos(a) if isinstance(a, str) else a for a in record.args)
+        except Exception:
+            pass
+        return True
+
+logging.getLogger("uvicorn.access").addFilter(_LogSinClaves())
 
 app = FastAPI()
 app.add_middleware(
@@ -98,7 +136,7 @@ WAHA_API_KEY  = os.environ.get("WAHA_API_KEY", "").strip()
 WAHA_SESSION  = re.sub(r"[^A-Za-z0-9_-]", "", os.environ.get("WAHA_SESSION", "")) or "default"
 WAHA_ACTIVO   = bool(WAHA_URL and WAHA_API_KEY)
 
-VERSION_APP = "v6.1 · 01/12/2026"          # cambiala en cada versión: así sabés si Render corre la nueva
+VERSION_APP = "v6.2 · 04/12/2026"          # cambiala en cada versión: así sabés si Render corre la nueva
 
 TABLA_CONVERS  = "Conversaciones"
 TABLA_PEDIDOS  = "Pedidos"
@@ -387,7 +425,72 @@ def usar(negocio):
     return negocio
 
 def _at_url(tabla, rid=""):
+    _at_contar()
     return "https://api.airtable.com/v0/%s/%s%s" % (N().airtable_base, tabla, ("/" + rid) if rid else "")
+
+# ---------- cuántas veces el bot usa Airtable este mes (el plan gratis trae 1.000 llamadas por mes) ----------
+AT_PLAN_GRATIS = 1000
+_AT_USO = {}                       # negocio -> llamadas todavía sin anotar en Upstash
+_AT_USO_LOCK = threading.Lock()
+
+def _at_mes():
+    return datetime.now(AR).strftime("%Y%m")
+
+def _at_contar():
+    try:
+        nid = N().id
+        with _AT_USO_LOCK:
+            _AT_USO[nid] = _AT_USO.get(nid, 0) + 1
+            pendientes = _AT_USO[nid]
+        if pendientes >= 10: _at_uso_volcar(nid)
+    except Exception:
+        pass
+
+def _at_uso_volcar(nid):
+    """Anota en Upstash las llamadas contadas y avisa UNA vez por mes si ya va por 800 de 1.000."""
+    with _AT_USO_LOCK:
+        k = _AT_USO.pop(nid, 0)
+    if not k: return None
+    clave = "at:uso:%s:%s" % (nid, _at_mes())
+    res = _upstash_varios([["INCRBY", clave, str(k)], ["EXPIRE", clave, str(40 * 86400)]])
+    if res is None:
+        with _AT_USO_LOCK: _AT_USO[nid] = _AT_USO.get(nid, 0) + k      # Upstash no anda: queda para después
+        return None
+    total = int(res[0] or 0)
+    if total >= AT_PLAN_GRATIS * 0.8 and total - k < AT_PLAN_GRATIS * 0.8:
+        aviso_unico("airtable_uso:" + _at_mes(),
+                    "📊 Airtable: el bot ya usó %d de las %d llamadas del mes\nSi tu Airtable es el plan gratis, al pasarte deja "
+                    "de guardar pedidos y charlas hasta el mes que viene (los pedidos te siguen llegando acá). Mirá el uso real "
+                    "en airtable.com → tu espacio → Configuración → «Public API calls»." % (total, AT_PLAN_GRATIS),
+                    cada=32 * 86400, botones=[[("📊 Abrir Airtable", "https://airtable.com")]])
+    return total
+
+def _at_uso_mes(nid):
+    """Llamadas del bot a Airtable en este mes (lo anotado más lo que falta anotar)."""
+    try: anotadas = int(_upstash(["GET", "at:uso:%s:%s" % (nid, _at_mes())]) or 0)
+    except Exception: anotadas = 0
+    with _AT_USO_LOCK:
+        return anotadas + _AT_USO.get(nid, 0)
+
+def _at_revisar_falla(r, que):
+    """Airtable no guardó algo: si es por un límite del plan, te avisa por Telegram (una vez por día)."""
+    try:
+        err = (r.json() or {}).get("error") or {}
+    except Exception:
+        err = {}
+    tipo = str(err.get("type") or "") if isinstance(err, dict) else str(err)
+    msj = str(err.get("message") or "") if isinstance(err, dict) else ""
+    print(">>> AIRTABLE no guardó (%s):" % que, getattr(r, "status_code", "?"), tipo, msj[:160])
+    if "RATE_LIMIT" in tipo.upper(): return False                       # 5 por segundo: pasa solo
+    if re.search(r"BILLING|LIMIT_EXCEEDED|QUOTA|RECORD.{0,12}LIMIT|ROW.{0,12}LIMIT|PLAN", tipo + " " + msj, re.I):
+        aviso_unico("airtable_limite",
+                    "⚠️ Airtable no está guardando: llegó a un límite del plan gratis (%s)\nEl plan gratis trae 1.000 llamadas por "
+                    "mes y 1.000 filas por base. Los pedidos te siguen llegando acá a Telegram, pero no quedan en la tabla "
+                    "Pedidos. Para destrabarlo: borrá charlas viejas de la tabla Conversaciones (las de verdad están en la "
+                    "memoria de Fer) o pasá a un plan pago." % (tipo or r.status_code),
+                    cada=24 * 3600, botones=[[("📊 Abrir Airtable", "https://airtable.com")]])
+        return True
+    return False
 
 def _at_hdr(con_json=False):
     h = {"Authorization": "Bearer " + N().airtable_key}
@@ -545,11 +648,56 @@ def guardar(sender, rol, mensaje, canal=None):
     else:
         HISTORIAL.setdefault(key, []).append(("user" if rol == "user" else "bot", mensaje))   # respaldo RAM
         if len(HISTORIAL[key]) > 40: HISTORIAL[key] = HISTORIAL[key][-40:]
-    # Además guarda en Airtable (solo para el visor de Charlas del panel)
+    # Además guarda en Airtable (solo para el visor de Charlas del panel): en segundo plano y de a 10 por llamada,
+    # así Fer no espera a Airtable para contestar y se gastan muchas menos llamadas del plan gratis.
     if rol == "dueno": linea = "[bot] 👤 " + mensaje      # en el panel se ve como respuesta de la tienda
-    cuerpo = {"fields": {"contact_id": sender, "canal": canal, "mensaje_entrante": linea}}
-    try: requests.post(_at_url(TABLA_CONVERS), headers=_at_hdr(True), json=cuerpo, timeout=10)
-    except Exception: pass
+    _at_charla({"contact_id": sender, "canal": canal, "mensaje_entrante": linea})
+
+# ---------- copia de las charlas en Airtable, en lotes ----------
+AT_LOTE_ESPERA = 20                   # segundos que junta mensajes antes de mandarlos (hasta 10 por llamada)
+_AT_CHARLAS = []                      # (negocio, campos)
+_AT_CHARLAS_LOCK = threading.Lock()
+_AT_CHARLAS_HAY = threading.Event()
+_AT_CHARLAS_HILO = {"vivo": False}
+
+def _at_charla(campos):
+    with _AT_CHARLAS_LOCK:
+        if len(_AT_CHARLAS) > 2000: del _AT_CHARLAS[:1000]          # Airtable caído mucho rato: que no crezca sin fin
+        _AT_CHARLAS.append((N(), campos))
+        if not _AT_CHARLAS_HILO["vivo"]:
+            _AT_CHARLAS_HILO["vivo"] = True
+            threading.Thread(target=_at_charlas_motor, name="airtable-charlas", daemon=True).start()
+    _AT_CHARLAS_HAY.set()
+
+def _at_vaciar_charlas():
+    """Manda a Airtable lo que haya en la cola: de a 10 registros por llamada, cada negocio a su base."""
+    with _AT_CHARLAS_LOCK:
+        lote = list(_AT_CHARLAS); del _AT_CHARLAS[:]
+    por_negocio = {}
+    for negocio, campos in lote:
+        por_negocio.setdefault(negocio.id, (negocio, []))[1].append(campos)
+    for negocio, filas in por_negocio.values():
+        def mandar(negocio=negocio, filas=filas):
+            usar(negocio)
+            for i in range(0, len(filas), 10):
+                try:
+                    r = requests.post(_at_url(TABLA_CONVERS), headers=_at_hdr(True), timeout=15,
+                                      json={"records": [{"fields": f} for f in filas[i:i + 10]], "typecast": True})
+                    if r.status_code != 200: _at_revisar_falla(r, "charlas")
+                except Exception as e:
+                    print(">>> AIRTABLE charlas error:", e)
+        contextvars.Context().run(mandar)
+    return len(lote)
+
+def _at_charlas_motor():
+    while True:
+        _AT_CHARLAS_HAY.wait()
+        threading.Event().wait(AT_LOTE_ESPERA)          # junta los mensajes que llegan seguidos
+        _AT_CHARLAS_HAY.clear()
+        try: _at_vaciar_charlas()
+        except Exception as e: print(">>> AIRTABLE charlas error:", e)
+
+atexit.register(_at_vaciar_charlas)          # si Render apaga el servidor, lo que quedó en la cola se manda igual
 
 # ---------- REGISTRO DE NEGOCIOS (Upstash, hash "negocios") ----------
 _REG = {"ts": 0.0, "lista": []}
@@ -916,24 +1064,190 @@ def enviar_foto(sender, url_foto):
     else: enviar_foto_messenger(sender, url_foto, fallback_url=url_foto)
 
 # ---------- TELEGRAM / WHATSAPP ----------
-def avisar_telegram(texto):
+# ---------- Telegram: avisos con formato, botones y sin perderse en silencio ----------
+_TG_RAYA = "━━━━━━━━━━━━━━━━"
+_TG_ESTADO = {}        # negocio -> {"ok": ts, "error": ts, "detalle": "..."} (lo muestra el diagnóstico)
+
+def _h(v):
+    """Texto seguro para los avisos con formato (que un nombre con < o & no rompa el mensaje)."""
+    return html.escape(str(v if v is not None else ""), quote=False)
+
+def _tg_plano(s):
+    return html.unescape(re.sub(r"<[^>]+>", "", str(s or "")))
+
+def _tg_decorar(texto):
+    """Un aviso de texto común queda con el estilo de la casa: el título en negrita y una raya debajo.
+    El título es la primera línea; si es muy larga, la primera oración (no corta en «Gs. 150.000»)."""
+    texto = str(texto or "").strip()
+    titulo, _, resto = texto.partition("\n")
+    m = re.search(r"(?<=[.!?:])\s+(?=[A-ZÁÉÍÓÚÑ¿¡(])", titulo[:140])
+    if m and m.start() >= 15 and len(titulo) - m.end() >= 15:      # "Título. El resto…" → título + detalle
+        titulo, resto = titulo[:m.start()], (titulo[m.end():] + ("\n" + resto if resto else ""))
+        if titulo.endswith(":"): titulo = titulo[:-1]
+    titulo, resto = titulo.strip(), resto.strip()
+    if len(titulo) > 160: return _h(texto)                    # sin un título claro: mejor sin negrita
+    return "<b>%s</b>%s" % (_h(titulo), ("\n%s\n%s" % (_TG_RAYA, _h(resto))) if resto else "")
+
+def _tg_tarjeta(emoji, titulo, filas, pie="", marca=""):
+    """Aviso armado: título en negrita, raya, filas y un pie (las filas ya vienen en HTML seguro)."""
+    cab = "%s <b>%s</b>%s" % (emoji, _h(titulo), (" · " + _h(marca)) if marca else "")
+    cuerpo = "\n".join(f for f in filas if f is not None)
+    return cab + "\n" + _TG_RAYA + "\n" + cuerpo.strip("\n") + (("\n" + _TG_RAYA + "\n" + pie) if pie else "")
+
+def _tg_corto(texto, largo):
+    """Corta en una palabra entera, con «…» (nada de «Recargabl»)."""
+    texto = " ".join(str(texto or "").split())
+    return texto if len(texto) <= largo else _gan_recortar(texto, largo - 1) + "…"
+
+def _tg_fila(icono, etiqueta, valor):
+    return "%s <b>%s:</b> %s" % (icono, _h(etiqueta), _h(valor if valor not in (None, "") else "-"))
+
+def _tg_wa(*numeros):
+    """Link de WhatsApp de un número de Paraguay (0981…, 981…, +595…) o de otro país con su código. "" si no sirve."""
+    for n in numeros:
+        s = str(n or "")
+        if not s or "lid" in s.lower() or "@" in s: continue      # id oculto de WhatsApp: no es un número
+        grupos = [re.sub(r"\D", "", g) for g in re.findall(r"\d[\d().\-]*\d|\d", s)]
+        for i in range(len(grupos)):                      # "0981 123 456", "+595 981 123456", "0981123456 o 0971…"
+            d = ""
+            for j in range(i, min(i + 5, len(grupos))):
+                d += grupos[j]
+                if d.startswith("00"): d = d[2:]
+                if d.startswith("5959") and len(d) == 12: return "https://wa.me/" + d             # celular
+                if d.startswith("595") and d[3:4] in "2345678" and len(d) in (11, 12): return "https://wa.me/" + d
+                if d.startswith("09") and len(d) == 10: return "https://wa.me/595" + d[1:]
+                if d.startswith("9") and len(d) == 9: return "https://wa.me/595" + d
+                if not d.startswith(("0", "595")) and 11 <= len(d) <= 13 and i == 0 and j == len(grupos) - 1:
+                    return "https://wa.me/" + d                # de otro país: solo si es TODO lo que escribió
+                if len(d) > 13: break
+    return ""
+
+def _tg_mapa(direccion, ciudad):
+    q = ", ".join(x for x in (str(direccion or "").strip(), str(ciudad or "").strip()) if x and x != "-")
+    return ("https://www.google.com/maps/search/?api=1&query=" + quote(q + ", Paraguay")) if q else ""
+
+def _tg_botones(botones):
+    filas = []
+    for fila in botones or []:
+        if isinstance(fila, tuple): fila = [fila]
+        f = [{"text": str(t)[:60], "url": u} for t, u in fila
+             if t and re.match(r"^https?://[^\s<>\"]+$", str(u or ""))]
+        if f: filas.append(f)
+    return {"inline_keyboard": filas} if filas else None
+
+def _tg_partes(texto, largo=3900):
+    """Telegram corta a las 4096 letras: un aviso largo va en partes, cortado en saltos de línea."""
+    texto, partes = str(texto or ""), []
+    while len(texto) > largo:
+        corte = texto.rfind("\n", 0, largo)
+        if corte < largo // 2: corte = largo
+        partes.append(texto[:corte]); texto = texto[corte:].lstrip("\n")
+    return partes + ([texto] if texto else [])
+
+def _tg_post(url, datos):
+    """Un envío a Telegram. Si pide esperar (muchos avisos juntos) o se cae un segundo, reintenta una vez."""
+    for intento in (1, 2):
+        try:
+            r = requests.post(url, json=datos, timeout=10)
+        except Exception as e:
+            print(">>> TELEGRAM error:", e); r = None
+        if intento == 2: return r
+        if r is None or getattr(r, "status_code", 0) >= 500: time.sleep(1); continue
+        if r.status_code == 429:
+            try: espera = float(((r.json() or {}).get("parameters") or {}).get("retry_after") or 1)
+            except Exception: espera = 1
+            if espera <= 5: time.sleep(espera); continue
+        return r
+    return None
+
+def _tg_error_guardado(n):
+    """El último aviso que NO salió (queda guardado 3 días en Upstash: sobrevive a los reinicios del servidor)."""
+    e = dict(_TG_ESTADO.get(n.id) or {})
+    if not e.get("error"):
+        try: e.update(json.loads(_upstash(["GET", "tg:error:" + n.id]) or "{}"))
+        except Exception: pass
+    return e if e.get("error") and float(e.get("error") or 0) > float(e.get("ok") or 0) else {}
+
+def avisar_telegram(texto, botones=None, html_listo=False, silencioso=False):
+    """Aviso al Telegram del dueño, con formato y botones. Si Telegram no acepta el formato o un botón, se manda igual
+    en texto plano; si no sale, queda anotado (y el diagnóstico te lo muestra). Devuelve True si llegó."""
     n = N()
-    if not (n.telegram_token and n.telegram_chat): return   # un negocio sin Telegram no avisa a nadie
-    try:
-        requests.post("https://api.telegram.org/bot%s/sendMessage" % n.telegram_token,
-                      json={"chat_id": n.telegram_chat, "text": texto}, timeout=10)
-    except Exception: pass
+    if not (n.telegram_token and n.telegram_chat): return False   # un negocio sin Telegram no avisa a nadie
+    url = "https://api.telegram.org/bot%s/sendMessage" % n.telegram_token
+    cuerpo = _sin_secretos(texto if html_listo else _tg_decorar(texto))
+    teclado = _tg_botones(botones)
+    partes = _tg_partes(cuerpo)
+    ok = True
+    for i, parte in enumerate(partes):
+        datos = {"chat_id": n.telegram_chat, "text": parte, "parse_mode": "HTML", "disable_notification": bool(silencioso),
+                 "link_preview_options": {"is_disabled": True}}
+        if teclado and i == len(partes) - 1: datos["reply_markup"] = teclado
+        r = _tg_post(url, datos)
+        if r is not None and r.status_code == 400 and "reply_markup" in datos:    # un botón que no le gustó
+            datos.pop("reply_markup"); r = _tg_post(url, datos)
+        if r is not None and r.status_code == 400:                                # el formato: va en texto plano
+            datos.pop("parse_mode", None); datos["text"] = _tg_plano(parte); r = _tg_post(url, datos)
+        if r is None or r.status_code != 200:
+            ok = False
+            try: detalle = (r.json() or {}).get("description") if r is not None else "sin conexión"
+            except Exception: detalle = "código %s" % getattr(r, "status_code", "?")
+            _TG_ESTADO[n.id] = dict(_TG_ESTADO.get(n.id) or {}, error=time.time(), detalle=str(detalle or "")[:160])
+            _upstash(["SET", "tg:error:" + n.id, json.dumps({"error": time.time(), "detalle": str(detalle or "")[:160],
+                                                             "aviso": _tg_plano(parte)[:80]}, ensure_ascii=False), "EX", "259200"])
+            print(">>> TELEGRAM no salió:", n.id, detalle)
+    if ok:
+        previo = _TG_ESTADO.get(n.id) or {}
+        if previo.get("error") or not previo.get("limpio"): _upstash(["DEL", "tg:error:" + n.id])   # 1 vez por arranque
+        _TG_ESTADO[n.id] = {"ok": time.time(), "limpio": True}
+    return ok
 
 _AVISOS_UNICOS = {}   # (negocio, tipo) -> cuándo se avisó (para no llenarte el Telegram con lo mismo)
+_META_ADS = "https://adsmanager.facebook.com/adsmanager/manage/ads"
 
-def aviso_unico(tipo, texto, cada=3600):
-    """Telegram al dueño del negocio actual, como mucho una vez cada `cada` segundos por tipo."""
-    clave = (N().id, tipo)
-    if time.time() - _AVISOS_UNICOS.get(clave, 0) < cada: return False
+def _aviso_permitido(clave, cada):
+    """True si este aviso no salió en los últimos `cada` segundos. Se acuerda en Upstash: el servidor gratis se
+    reinicia unas 20 veces por día y, en memoria, cada reinicio volvía a mandar el mismo aviso."""
+    clave = str(clave)[:150]
+    res = _upstash_varios([["SET", "avisado:" + clave, str(int(time.time())), "NX", "EX", str(max(60, int(cada)))]])
+    if res is not None: return res[0] == "OK"
+    if time.time() - _AVISOS_UNICOS.get(clave, 0) < cada: return False      # sin Upstash: en memoria
     if len(_AVISOS_UNICOS) > 5000: _AVISOS_UNICOS.clear()
     _AVISOS_UNICOS[clave] = time.time()
-    avisar_telegram(texto)
     return True
+
+def _aviso_olvidar(clave):
+    """Para que el próximo aviso de este tipo salga enseguida (ej.: volvió el WhatsApp → si se cae otra vez, avisa)."""
+    clave = str(clave)[:150]
+    _AVISOS_UNICOS.pop(clave, None)
+    _upstash(["DEL", "avisado:" + clave])
+
+def aviso_unico(tipo, texto, cada=3600, botones=None, silencioso=False):
+    """Telegram al dueño del negocio actual, como mucho una vez cada `cada` segundos por tipo."""
+    if not _aviso_permitido("%s:%s" % (N().id, tipo), cada): return False
+    avisar_telegram(texto, botones=botones, silencioso=silencioso)
+    return True
+
+def _tg_chequeo(n):
+    """(ok, detalle) de Telegram para el diagnóstico: que el bot exista y que te pueda escribir."""
+    if not (n.telegram_token and n.telegram_chat):
+        return False, "No está cargado (TELEGRAM_TOKEN y TELEGRAM_CHAT): los pedidos y alertas no te llegan a ningún lado."
+    try:
+        r = requests.get("https://api.telegram.org/bot%s/getChat" % n.telegram_token, params={"chat_id": n.telegram_chat}, timeout=10)
+    except Exception as e:
+        return False, "Telegram no responde ahora (%s). Si sigue, los avisos no te llegan." % _sin_secretos(e)[:80]
+    if r.status_code == 401:
+        return False, "El token del bot no sirve (lo borraron o lo cambiaron en @BotFather). Cargá el nuevo en TELEGRAM_TOKEN."
+    if r.status_code in (400, 403):
+        return False, ("El bot no te puede escribir: abrí tu bot en Telegram y tocá «Iniciar» (o lo bloqueaste). "
+                       "Si cambiaste de chat, revisá TELEGRAM_CHAT.")
+    if r.status_code != 200:
+        return False, "Telegram respondió %s. Probá de nuevo en un rato." % r.status_code
+    err = _tg_error_guardado(n)
+    if err:
+        hace = max(1, int((time.time() - float(err["error"])) / 60))
+        hace = ("%d min" % hace) if hace < 120 else ("%d h" % (hace // 60))
+        return True, "Responde bien · ojo: un aviso de hace %s no salió (%s)." % (hace, err.get("detalle") or "sin detalle")
+    return True, "OK · te llegan los pedidos y alertas"
 
 def enviar_whatsapp(texto):
     n = N()
@@ -1015,20 +1329,26 @@ def total_con_envio(precio, ciudad):
         base += envio_interior_actual()
     return base
 
-def formatear_pedido(resumen):
+def formatear_pedido_tg(resumen):
+    """(aviso, botones) del pedido nuevo para Telegram: lo importante arriba y botones para escribirle y ver la dirección."""
     d = _parsear(resumen)
     total = total_con_envio(d["precio"], d["ciudad"])
     envio = envio_interior_actual()
-    extra = " (incluye envío interior +%s)" % f"{envio:,}".replace(",", ".") if es_interior(d["ciudad"]) else ""
-    por_wa = ""
-    if _CANAL.get() == "whatsapp":
-        por_wa = "\n💬  Entró por WhatsApp" + (": wa.me/" + _WA_TEL.get() if _WA_TEL.get() else "")
-    nota = ("\n📝  Nota:       %s" % d["nota"]) if d.get("nota") else ""
-    return ("🛍️  NUEVO PEDIDO — %s\n━━━━━━━━━━━━━━━\n"
-            "👤  Nombre:     %s\n📍  Ciudad:     %s\n📞  Teléfono:   %s\n🏠  Dirección:  %s%s\n"
-            "━━━━━━━━━━━━━━━\n💜  Producto:   %s\n💰  Total:      Gs. %s%s\n🕒  %s hs%s"
-            % (N().nombre, d["nombre"] or "-", d["ciudad"] or "-", d["tel"] or "-", d["direccion"] or "-", nota,
-               d["producto"] or "Producto", f"{total:,}".replace(",", "."), extra, ahora(), por_wa))
+    por_wa = _CANAL.get() == "whatsapp"
+    wa = _tg_wa(d["tel"], _WA_TEL.get() if por_wa else "")
+    filas = ["📦 <b>%s</b>" % _h(d["producto"] or "Producto"),
+             "💰 <b>Gs. %s</b> · contra entrega" % f"{total:,}".replace(",", "."),
+             ("      ↳ incluye envío al interior: Gs. %s" % f"{envio:,}".replace(",", ".")) if es_interior(d["ciudad"]) else None,
+             "",
+             _tg_fila("👤", "Nombre", d["nombre"]), _tg_fila("📍", "Ciudad", d["ciudad"]),
+             _tg_fila("📞", "Teléfono", d["tel"]), _tg_fila("🏠", "Dirección", d["direccion"]),
+             _tg_fila("📝", "Nota", d["nota"]) if d.get("nota") else None]
+    pie = "🕒 %s hs · %s" % (_h(ahora()), "💬 entró por WhatsApp" if por_wa else "💙 entró por Messenger")
+    if wa: pie += " · <a href=\"%s\">%s</a>" % (wa, _h(wa.replace("https://", "")))
+    pie += "\n👉 <b>Cargalo en Zappy</b> para confirmarlo."
+    botones = [[("💬 Escribirle", wa), ("🗺️ Ver en el mapa", _tg_mapa(d["direccion"], d["ciudad"]))]]
+    if por_wa and N().principal and WAHA_ACTIVO: botones.append([("📋 Ver la charla en /whatsapp", GAN_SITIO + "/whatsapp")])
+    return _tg_tarjeta("🛍️", "NUEVO PEDIDO", filas, pie, marca=N().nombre), botones
 
 def formatear_pedido_whatsapp(resumen):
     d = _parsear(resumen)
@@ -1056,6 +1376,9 @@ def guardar_pedido(resumen, sender=""):
         r = requests.post(_at_url(TABLA_PEDIDOS), headers=_at_hdr(True), json={"fields": campos, "typecast": True}, timeout=10)
         if r.status_code == 200: return str(r.json().get("id") or "")
         print(">>> guardar_pedido:", r.status_code, r.text[:200])
+        if not _at_revisar_falla(r, "pedido"):
+            aviso_unico("pedido_no_guardado", "⚠️ Un pedido NO quedó guardado en Airtable (código %s)\nYa te llegó acá: cargalo "
+                        "en Zappy igual. Si se repite, tocá «Revisar ahora» en /ganadores." % r.status_code, cada=6 * 3600)
     except Exception as e: print(">>> guardar_pedido error:", e)
     return ""
 
@@ -1117,7 +1440,8 @@ def revisar_pedido(sender, respuesta):
     recientes = _pedidos_recientes(sender)
     previo = next((p for p in reversed(recientes) if _mismo_producto(p.get("campos", {}).get("Producto", ""), d["producto"])), None)
     if not previo:
-        avisar_telegram(formatear_pedido(respuesta))
+        aviso, botones = formatear_pedido_tg(respuesta)
+        avisar_telegram(aviso, botones=botones, html_listo=True)
         enviar_whatsapp(formatear_pedido_whatsapp(respuesta))
         rid = guardar_pedido(respuesta, sender)
         gan_medir_pedido(respuesta, sender)                   # laboratorio: un pedido más de ese producto
@@ -1138,8 +1462,13 @@ def revisar_pedido(sender, respuesta):
         except Exception as e: print(">>> actualizar pedido error:", e)
     detalle = "\n".join("• %s: %s" % (_NOMBRES_CAMPO.get(k, k), v) for k, v in cambios.items())
     quien = nuevos.get("Nombre") or viejos.get("Nombre") or sender
-    avisar_telegram("✏️ PEDIDO ACTUALIZADO — %s\n👤 %s\n%s\n(Es el MISMO pedido de hace %d min: no es uno nuevo.)"
-                    % (N().nombre, quien, detalle, max(1, int((time.time() - float(previo.get("ts") or 0)) / 60))))
+    minutos = max(1, int((time.time() - float(previo.get("ts") or 0)) / 60))
+    avisar_telegram(_tg_tarjeta("✏️", "PEDIDO ACTUALIZADO", [_tg_fila("👤", "Cliente", quien), ""] +
+                                ["• <b>%s:</b> %s" % (_h(_NOMBRES_CAMPO.get(k, k)), _h(v)) for k, v in cambios.items()],
+                                "⚠️ Es el <b>MISMO</b> pedido de hace %d min: no cargues otro, solo corregí estos datos." % minutos,
+                                marca=N().nombre),
+                    botones=[[("💬 Escribirle", _tg_wa(nuevos.get("Telefono") or viejos.get("Telefono"),
+                                                         sender if canal_de(sender) == "whatsapp" else ""))]], html_listo=True)
     enviar_whatsapp("✏️ *Actualización de un pedido* (NO cargues otro)\n👤 %s\n%s" % (quien, detalle))
     previo["campos"] = dict(viejos, **cambios)
     _guardar_pedidos_recientes(sender, recientes)
@@ -1151,7 +1480,9 @@ def revisar_pedido(sender, respuesta):
 def revisar_interes(sender, respuesta):
     m = re.search(r"\[INTERES\](.*?)\[/INTERES\]", respuesta, re.DOTALL)
     if not m: return respuesta
-    avisar_telegram("👀 INTERÉS de un cliente en %s:\n%s" % (N().nombre, m.group(1).strip()))
+    avisar_telegram(_tg_tarjeta("👀", "INTERÉS: buscan algo que no tenés", ["«<i>%s</i>»" % _h(m.group(1).strip())],
+                                "🏆 El cazador lo suma para elegir los próximos ganadores.", marca=N().nombre),
+                    botones=[[("🏆 Abrir el cazador", GAN_SITIO + "/ganadores")]] if N().principal else None, html_listo=True)
     gan_anotar_pedido(m.group(1).strip())                  # el cazador de ganadores lo tiene en cuenta
     return re.sub(r"\[INTERES\].*?\[/INTERES\]", "", respuesta, flags=re.DOTALL).strip()
 
@@ -1164,15 +1495,16 @@ def revisar_humano(sender, respuesta):
         horas = _solo_numero(waha_cfg().get("pausa_horas")) or 12
         _WAHA_CORTAR.set(False)                 # que igual pueda mandar el "ya te escribe alguien del equipo"
         _waha_pausar(str(sender), horas)
-        donde = ("Entró por tu WhatsApp. Fer se calla %d h en esa charla: respondele desde el celu%s."
-                 % (horas, (" (https://wa.me/%s)" % sender) if str(sender).isdigit() else ""))
+        donde = "Entró por tu WhatsApp. Fer se calla %d h en esa charla: respondele vos desde el celu." % horas
     elif canal_de(sender) == "whatsapp":
-        donde = ("Entró por WhatsApp. Escribile desde tu WhatsApp: https://wa.me/%s" % sender) if str(sender).isdigit() \
+        donde = "Entró por WhatsApp: escribile desde tu WhatsApp." if str(sender).isdigit() \
                 else "Entró por WhatsApp (no comparte su número): mirá la charla en el panel."
     else:
         donde = "Entró por Messenger: buscalo en la bandeja de la página."
-    avisar_telegram("🙋 Un cliente de %s pide hablar con una persona.\nMotivo: %s\n%s"
-                    % (N().nombre, m.group(1).strip() or "-", donde))
+    wa = _tg_wa(sender) if canal_de(sender) == "whatsapp" and str(sender).isdigit() else ""
+    avisar_telegram(_tg_tarjeta("🙋", "Un cliente pide hablar con una persona", [_tg_fila("💭", "Motivo", m.group(1).strip()), "",
+                                _h(donde)], marca=N().nombre),
+                    botones=[[("💬 Responderle ahora", wa)]], html_listo=True)
     return re.sub(r"\[HUMANO\].*?\[/HUMANO\]", "", respuesta, flags=re.DOTALL).strip()
 
 _TAG_FOTOS = re.compile(r"\[(MAS)?FOTOS(?:\s*:\s*([^\]]*))?\]", re.IGNORECASE)
@@ -1280,10 +1612,37 @@ def pide_borrar_datos(texto):
     t = " ".join(_norm(texto).split())
     return any(f in t for f in FRASES_BORRAR)
 
+class _RespLista:
+    """Respuesta armada (como la de requests) con una lista de registros de Airtable."""
+    def __init__(self, status, registros=None, texto=""):
+        self.status_code, self._regs, self.text = status, registros or [], texto
+    def json(self):
+        return {"records": self._regs}
+
+def _charlas_recientes(maximo=300):
+    """Las charlas MÁS NUEVAS de la tabla Conversaciones (hasta `maximo`), ordenadas de la más vieja a la más nueva.
+    Antes se pedía «maxRecords»: Airtable devuelve de a 100 y en orden de creación, así que el panel veía las 100 más
+    VIEJAS (el 04/12 ya no mostraba ninguna charla de diciembre). Ahora mira los últimos 10 días (o 2, si hay más de 500)."""
+    regs, offset = [], None
+    for dias in (10, 2):
+        params = {"pageSize": 100, "filterByFormula": "IS_AFTER(CREATED_TIME(), DATEADD(NOW(), -%d, 'days'))" % dias}
+        regs, offset = [], None
+        for _ in range(5):                      # hasta el final de la ventana (máx. 500): las nuevas vienen al último
+            if offset: params["offset"] = offset
+            r = requests.get(_at_url(TABLA_CONVERS), headers=_at_hdr(), params=params, timeout=10)
+            if r.status_code != 200: return r
+            datos = r.json() or {}
+            regs += datos.get("records", []); offset = datos.get("offset")
+            if not offset: break
+        if not offset: break                    # entraron todas las de la ventana
+    regs.sort(key=lambda x: x.get("createdTime", ""))
+    return _RespLista(200, regs[-int(maximo):])
+
 def _registros_de(tabla, campo, contacto):
     regs, offset = [], None
+    valor = str(contacto).replace("\\", "\\\\").replace("'", "\\'")
     for _ in range(20):
-        params = {"filterByFormula": "{%s}='%s'" % (campo, contacto), "pageSize": 100}
+        params = {"filterByFormula": "{%s}='%s'" % (campo, valor), "pageSize": 100}
         if offset: params["offset"] = offset
         r = requests.get(_at_url(tabla), headers=_at_hdr(), params=params, timeout=10)
         if r.status_code != 200: break
@@ -1328,8 +1687,7 @@ def borrar_datos_cliente(sender):
 
 # ---------- REPORTES (modo dueño / panel) ----------
 def resumen_ventas():
-    r = requests.get(_at_url(TABLA_PEDIDOS), headers=_at_hdr(),
-                     params={"maxRecords": 100}, timeout=10)
+    r = _pedidos_todos()
     if r.status_code != 200: return "No pude leer los pedidos."
     regs = r.json().get("records", [])
     if not regs: return "Todavía no hay pedidos cargados."
@@ -1341,8 +1699,7 @@ def resumen_ventas():
     return "\n".join(lineas)
 
 def productos_ganadores():
-    r = requests.get(_at_url(TABLA_PEDIDOS), headers=_at_hdr(),
-                     params={"maxRecords": 100}, timeout=10)
+    r = _pedidos_todos()
     if r.status_code != 200: return "Sin datos de productos."
     conteo = {}
     for reg in r.json().get("records", []):
@@ -1353,8 +1710,7 @@ def productos_ganadores():
     return "\n".join("%d. %s — %d ventas" % (i + 1, n, c) for i, (n, c) in enumerate(ranking))
 
 def leer_conversaciones():
-    r = requests.get(_at_url(TABLA_CONVERS), headers=_at_hdr(),
-                     params={"maxRecords": 60}, timeout=10)
+    r = _charlas_recientes(60)
     if r.status_code != 200: return "No pude leer las conversaciones."
     regs = r.json().get("records", [])
     return "\n".join(reg.get("fields", {}).get("mensaje_entrante", "") for reg in regs) or "Sin conversaciones."
@@ -1492,7 +1848,6 @@ def procesar_whatsapp(phone_id, valor, m):
     except Exception as _e:
         print(">>> EVENTO WhatsApp error:", _e)
 
-_AVISOS_WA = {}      # (negocio, código de error) -> cuándo se avisó por última vez
 PISTAS_WA = {
     "131042": "Falta o falló el medio de pago de la cuenta de WhatsApp en Meta.",
     "131047": "Pasaron más de 24 horas desde el último mensaje del cliente: Meta ya no deja contestarle con texto libre.",
@@ -1511,8 +1866,7 @@ def procesar_falla_whatsapp(phone_id, estado):
         detalle = str((err.get("error_data") or {}).get("details") or err.get("message") or err.get("title") or "sin detalle")[:200]
         print(">>> WHATSAPP no entregó:", negocio.id, codigo, detalle)
         k = (negocio.id, codigo)
-        if time.time() - _AVISOS_WA.get(k, 0) < 6 * 3600: return
-        _AVISOS_WA[k] = time.time()
+        if not _aviso_permitido("wa_falla:%s:%s" % k, 6 * 3600): return
         avisar_telegram(("⚠️ WHATSAPP %s: Meta no entregó un mensaje del bot.\nMotivo: %s (código %s)\n%s"
                          % (negocio.marca_aviso, detalle, codigo or "-", PISTAS_WA.get(codigo, ""))).strip())
     except Exception as _e:
@@ -1523,9 +1877,12 @@ def atender_comprobante(sender, info):
     if not (info and info.get("comprobante")): return False
     if info.get("monto") or info.get("referencia"):
         marcar_pedido_por_contacto(sender, "Pendiente de Verificación")
-        avisar_telegram("🧾 COMPROBANTE recibido de un cliente de %s:\nMonto: %s | Ref: %s | Banco: %s\nCliente: %s"
-                        % (N().nombre, info.get("monto") or "-", info.get("referencia") or "-",
-                           info.get("banco_origen") or "-", sender))
+        wa = _tg_wa(sender) if canal_de(sender) == "whatsapp" else ""
+        avisar_telegram(_tg_tarjeta("🧾", "COMPROBANTE de pago recibido",
+                                    [_tg_fila("💵", "Monto", info.get("monto")), _tg_fila("🔢", "Referencia", info.get("referencia")),
+                                     _tg_fila("🏦", "Banco", info.get("banco_origen")), _tg_fila("👤", "Cliente", sender)],
+                                    "👉 Fijate en tu banco que haya entrado <b>antes</b> de confirmar el pedido.", marca=N().nombre),
+                        botones=[[("💬 Escribirle", wa)]], html_listo=True)
         resp = "¡Recibí tu comprobante! 🙏 Lo estoy verificando y en un ratito te confirmo. Gracias por tu compra 💜"
     else:
         resp = "Recibí tu comprobante 🙌 pero no lo pude leer bien: ¿me lo reenviás un poco más claro?"
@@ -1603,12 +1960,12 @@ def registrar_anuncio(sender, texto):
                 aviso_unico("ad_agotado:" + _norm(nombre)[:40],
                             "📣 Te están entrando clientes del anuncio de «%s», pero en tu catálogo figura AGOTADO.\n"
                             "Pausá ese anuncio en Meta para no pagar por clientes que no podés atender (o reponé el stock)."
-                            % nombre, cada=6 * 3600)
+                            % nombre, cada=6 * 3600, botones=[[("📣 Abrir el Administrador de anuncios", _META_ADS)]])
             else:
                 aviso_unico("ad_sin_producto:" + _norm(anuncio)[:40],
                             "📣 Te están entrando clientes del anuncio «%s…», pero no encuentro ese producto en tu catálogo "
                             "(o está apagado). Fer no sabe precio ni fotos: cargalo/activalo o pausá el anuncio." % anuncio[:70],
-                            cada=12 * 3600)
+                            cada=12 * 3600, botones=[[("📣 Abrir el Administrador de anuncios", _META_ADS)]])
         if N().principal and _RE_CARO.search(_norm(texto)):
             clave = _upstash(["GET", "lab:quien:" + str(sender)[:80]])
             if clave: _lab_anotar("o", str(clave), sender)
@@ -1774,7 +2131,7 @@ def _no_auth():
 @app.get("/api/panel/resumen")
 def panel_resumen(x_clave: str = Header(default="")):
     if not _panel_ok(x_clave): return _no_auth()
-    r = requests.get(_at_url(TABLA_PEDIDOS), headers=_at_hdr(), params={"maxRecords": 100}, timeout=10)
+    r = _pedidos_todos()
     pedidos = [x.get("fields", {}) for x in r.json().get("records", [])] if r.status_code == 200 else []
     hoy = datetime.now(AR).strftime("%d/%m/%Y")
     def es(estado): return sum(1 for p in pedidos if str(p.get("Estado", "")).lower() == estado)
@@ -1786,7 +2143,7 @@ def panel_resumen(x_clave: str = Header(default="")):
 @app.get("/api/panel/pedidos")
 def panel_pedidos(x_clave: str = Header(default="")):
     if not _panel_ok(x_clave): return _no_auth()
-    r = requests.get(_at_url(TABLA_PEDIDOS), headers=_at_hdr(), params={"maxRecords": 100}, timeout=10)
+    r = _pedidos_todos()
     if r.status_code != 200: return {"pedidos": [], "error": r.text}
     out = []
     for reg in r.json().get("records", []):
@@ -1888,14 +2245,14 @@ def panel_fer(d: dict = Depends(_cuerpo), x_clave: str = Header(default="")):
 def panel_seguimiento(x_clave: str = Header(default="")):
     if not _panel_ok(x_clave): return _no_auth()
     # 1) Contactos que YA compraron (tienen pedido con su Contacto)
-    rp = requests.get(_at_url(TABLA_PEDIDOS), headers=_at_hdr(), params={"maxRecords": 100}, timeout=10)
+    rp = _pedidos_todos()
     compraron = set()
     if rp.status_code == 200:
         for reg in rp.json().get("records", []):
             c = reg.get("fields", {}).get("Contacto", "")
             if c: compraron.add(str(c))
     # 2) Todas las charlas, agrupadas por contacto
-    rc = requests.get(_at_url(TABLA_CONVERS), headers=_at_hdr(), params={"maxRecords": 300}, timeout=10)
+    rc = _charlas_recientes(300)
     if rc.status_code != 200: return {"seguimiento": [], "error": rc.text}
     registros = rc.json().get("records", [])
     registros.sort(key=lambda x: x.get("createdTime", ""))
@@ -1929,7 +2286,7 @@ def panel_reenganche(d: dict = Depends(_cuerpo), x_clave: str = Header(default="
 @app.get("/api/panel/conversaciones")
 def panel_conversaciones(x_clave: str = Header(default="")):
     if not _panel_ok(x_clave): return _no_auth()
-    r = requests.get(_at_url(TABLA_CONVERS), headers=_at_hdr(), params={"maxRecords": 200}, timeout=10)
+    r = _charlas_recientes(300)
     if r.status_code != 200: return {"conversaciones": [], "error": r.text}
     registros = r.json().get("records", [])
     registros.sort(key=lambda x: x.get("createdTime", ""))
@@ -1982,14 +2339,26 @@ def _ok2(clave_header, clave_query):
     return _panel_ok(clave_header) or _panel_ok(clave_query)
 
 # ---------- Helper: leer TODOS los pedidos (con paginación) ----------
+def _pedidos_todos():
+    """Todos los pedidos (de a 100 por llamada), como respuesta. Antes varias pantallas pedían «maxRecords: 100»:
+    con más de 100 pedidos, los NUEVOS no aparecían (Airtable los devuelve del más viejo al más nuevo)."""
+    regs, offset = [], None
+    for _ in range(10):
+        params = {"pageSize": 100}
+        if offset: params["offset"] = offset
+        r = requests.get(_at_url(TABLA_PEDIDOS), headers=_at_hdr(), params=params, timeout=10)
+        if r.status_code != 200: return r
+        datos = r.json() or {}
+        regs += datos.get("records", []); offset = datos.get("offset")
+        if not offset: break
+    return _RespLista(200, regs)
+
 def _leer_pedidos():
-    url = _at_url(TABLA_PEDIDOS)
-    headers = _at_hdr()
     registros, offset = [], None
     for _ in range(10):
         params = {"pageSize": 100}
         if offset: params["offset"] = offset
-        r = requests.get(url, headers=headers, params=params, timeout=10)
+        r = requests.get(_at_url(TABLA_PEDIDOS), headers=_at_hdr(), params=params, timeout=10)
         if r.status_code != 200: break
         data = r.json()
         registros += data.get("records", [])
@@ -2083,8 +2452,7 @@ def panel_seguimiento_plus(x_clave: str = Header(default=""), clave: str = ""):
         c = reg.get("fields", {}).get("Contacto", "")
         if c: compraron.add(str(c))
     # charlas agrupadas por contacto, con la última fecha
-    r = requests.get(_at_url(TABLA_CONVERS), headers=_at_hdr(),
-                     params={"maxRecords": 300}, timeout=10)
+    r = _charlas_recientes(300)
     if r.status_code != 200: return {"seguimiento": [], "error": r.text}
     registros = r.json().get("records", [])
     registros.sort(key=lambda x: x.get("createdTime", ""))
@@ -2131,8 +2499,7 @@ def panel_analisis_charlas(x_clave: str = Header(default=""), clave: str = ""):
     for reg in _leer_pedidos():
         c = reg.get("fields", {}).get("Contacto", "")
         if c: compraron.add(str(c))
-    r = requests.get(_at_url(TABLA_CONVERS), headers=_at_hdr(),
-                     params={"maxRecords": 300}, timeout=10)
+    r = _charlas_recientes(300)
     if r.status_code != 200: return {"analisis": "", "error": r.text}
     registros = r.json().get("records", [])
     registros.sort(key=lambda x: x.get("createdTime", ""))
@@ -2275,9 +2642,8 @@ def panel_cliente(id: str = "", x_clave: str = Header(default=""), clave: str = 
         if str(f.get("Contacto", "")) == str(id):
             pedidos.append({"producto": f.get("Producto", "-"), "total": f.get("Total", "-"),
                             "fecha": f.get("Fecha", "-"), "estado": f.get("Estado", "-")})
-    # su charla
-    r = requests.get(_at_url(TABLA_CONVERS), headers=_at_hdr(),
-                     params={"maxRecords": 300}, timeout=10)
+    # su charla (solo la de esa persona, aunque sea vieja)
+    r = _RespLista(200, _registros_de(TABLA_CONVERS, "contact_id", id))
     charla = []
     if r.status_code == 200:
         regs = r.json().get("records", [])
@@ -2369,7 +2735,7 @@ def _diagnostico(avisar="", extra=False, profundo=False):
     n = N()
     checks = []
     def add(nombre, ok, detalle):
-        checks.append({"nombre": nombre, "estado": "ok" if ok else "falla", "detalle": detalle})
+        checks.append({"nombre": nombre, "estado": "ok" if ok else "falla", "detalle": _sin_secretos(detalle)})
     add("Versión del código", True, VERSION_APP)
 
     # 1) AIRTABLE + tablas + columnas clave
@@ -2397,6 +2763,11 @@ def _diagnostico(avisar="", extra=False, profundo=False):
         # Conversaciones
         rv = requests.get(_at_url(TABLA_CONVERS), headers=headers, params={"maxRecords": 1}, timeout=10)
         add("Airtable · Conversaciones", rv.status_code == 200, "OK" if rv.status_code == 200 else "No responde (%s)." % rv.status_code)
+        _at_uso_volcar(n.id)
+        uso = _at_uso_mes(n.id)
+        add("Airtable · uso del mes", uso < AT_PLAN_GRATIS * 0.9,
+            ("~%d llamadas del bot este mes" % uso) + (" (si es el plan gratis: %d por mes)" % AT_PLAN_GRATIS) +
+            ("" if uso < AT_PLAN_GRATIS * 0.9 else ". Ojo: está por llegar al límite y deja de guardar pedidos y charlas."))
     except Exception as e:
         add("Airtable", False, "Error de conexión: " + str(e)[:120])
 
@@ -2478,6 +2849,10 @@ def _diagnostico(avisar="", extra=False, profundo=False):
         except Exception as e:
             add("Cazador de ganadores", False, "Error al revisarlo: " + str(e)[:120])
 
+    # 3f) TELEGRAM (por donde te llegan los pedidos y las alertas)
+    if n.telegram_token or n.telegram_chat or n.principal:
+        add("Telegram (avisos)", *_tg_chequeo(n))
+
     # 4) GEMINI (cerebro)
     try:
         rg = requests.post(_gemini(), json={"contents": [{"parts": [{"text": "ping"}]}]}, timeout=15)
@@ -2511,7 +2886,11 @@ def _diagnostico(avisar="", extra=False, profundo=False):
     # - avisa UNA sola vez cuando todo se recupera
     if avisar == "1":
         try:
-            ultimo = _DIAG_ULTIMO.setdefault(n.id, {"firma": None, "ts": 0})
+            if n.id not in _DIAG_ULTIMO:          # tras un reinicio, se acuerda de lo último que avisó (Upstash)
+                try: _DIAG_ULTIMO[n.id] = json.loads(_upstash(["GET", "diag:ultimo:" + n.id]) or "null") or {}
+                except Exception: _DIAG_ULTIMO[n.id] = {}
+            ultimo = _DIAG_ULTIMO[n.id]
+            antes = dict(ultimo)
             firma = "|".join(sorted(c["nombre"] for c in fallas))
             ahora = datetime.now(timezone.utc).timestamp()
             prev = ultimo.get("firma")
@@ -2520,15 +2899,21 @@ def _diagnostico(avisar="", extra=False, profundo=False):
                 cambio = (firma != prev)
                 paso_tiempo = (ahora - ultimo.get("ts", 0)) > COOLDOWN
                 if cambio or paso_tiempo:
-                    texto = "⚠️ DIAGNÓSTICO %s — revisá:\n" % n.marca_aviso + "\n".join("• %s: %s" % (c["nombre"], c["detalle"]) for c in fallas)
-                    avisar_telegram(texto)
+                    avisar_telegram(_tg_tarjeta("⚠️", "DIAGNÓSTICO: %d cosa%s para revisar" % (len(fallas), "" if len(fallas) == 1 else "s"),
+                                                ["🔴 <b>%s</b>\n%s\n" % (_h(c["nombre"]), _h(c["detalle"])) for c in fallas],
+                                                "🩺 Cuando lo arregles, tocá «Revisar ahora» en /ganadores.", marca=n.nombre),
+                                    botones=[[("🩺 Abrir el diagnóstico", GAN_SITIO + "/ganadores")]] if n.principal else None,
+                                    html_listo=True)
                     ultimo["firma"] = firma
                     ultimo["ts"] = ahora
             else:
                 if prev:
-                    avisar_telegram("✅ %s: lo que estaba fallando ya se recuperó. Todo volvió a la normalidad." % n.marca_aviso)
+                    avisar_telegram("✅ %s: todo volvió a la normalidad\nLo que estaba fallando ya se recuperó." % n.nombre,
+                                    silencioso=True)
                 ultimo["firma"] = None
-                ultimo["ts"] = ahora
+                ultimo["ts"] = ahora if prev else ultimo.get("ts", 0)
+            if ultimo != antes:
+                _upstash(["SET", "diag:ultimo:" + n.id, json.dumps(ultimo), "EX", str(7 * 86400)])
         except Exception:
             pass
 
@@ -2567,7 +2952,7 @@ def panel_acciones(x_clave: str = Header(default=""), clave: str = ""):
 
     # 1) LEADS que hablaron y no compraron
     try:
-        rv = requests.get(_at_url(TABLA_CONVERS), headers=headers, params={"maxRecords": 300}, timeout=10)
+        rv = _charlas_recientes(300)
         if rv.status_code == 200:
             charlas = {}
             for reg in rv.json().get("records", []):
@@ -3362,7 +3747,7 @@ WAHA_MAX_3MIN   = 18       # Fer nunca le manda más de 18 mensajes en 3 minutos
 WAHA_MAX_HORA   = 60       # …ni más de 60 en una hora. Una charla normal con fotos y video no llega ni a la mitad.
 WAHA_FOTOS_TANDA = 2       # de una tanda de fotos, Fer mira como mucho 2 (las demás solo las cuenta)
 
-_WAHA_EST    = {"estado": "", "yo": "", "avisado": "", "base": "", "firma_mal": 0.0}
+_WAHA_EST    = {"estado": "", "yo": "", "avisado": "", "base": "", "firma_mal": 0.0, "ts": 0.0}
 _WAHA_CFG    = {"ts": 0.0, "datos": dict(WAHA_DEFECTO)}
 _WAHA_MEM    = {}          # respaldo en RAM si Upstash no responde
 _WAHA_LOCK   = threading.Lock()
@@ -3376,7 +3761,6 @@ _WAHA_FOTO_TS  = {}        # chat -> cuándo Fer mandó fotos
 _WAHA_RITMO    = threading.Lock()
 _WAHA_ULTIMO   = [0.0]
 _WAHA_TECLEO   = {}        # chat -> desde cuándo muestra "escribiendo…"
-_WAHA_AVISOS   = {}        # tipo de aviso -> cuándo se mandó (para no spamear Telegram)
 _WAHA_LLEGADAS = {}        # cliente -> cuándo llegaron sus últimos mensajes (para detectar avalanchas)
 _WAHA_INUNDADOS = {}       # cliente -> cuándo se lo marcó por avalancha
 _WAHA_BAJADAS  = {}        # cliente -> cuándo se bajaron sus últimas fotos/audios
@@ -3444,11 +3828,11 @@ def _waha_ts(v):
     return t / 1000.0 if t > 1e12 else t
 
 def _waha_avisar(tipo, texto, cada=1800):
-    """Aviso a tu Telegram, como mucho una vez cada `cada` segundos por tipo."""
-    if time.time() - _WAHA_AVISOS.get(tipo, 0) < cada: return
-    _WAHA_AVISOS[tipo] = time.time()
+    """Aviso a tu Telegram, como mucho una vez cada `cada` segundos por tipo (con el botón para ir a /whatsapp)."""
+    if not _aviso_permitido("waha:" + tipo, cada): return
     usar(PRINCIPAL)
-    avisar_telegram(texto)
+    texto = re.sub(r"https?://[^\s]+?/whatsapp\b", "/whatsapp", texto)       # el botón de abajo ya lleva ahí
+    avisar_telegram(texto, botones=[[("📱 Abrir /whatsapp", GAN_SITIO + "/whatsapp")]])
 
 
 # ---------- ajustes (se cambian desde /whatsapp) ----------
@@ -4089,12 +4473,18 @@ def _waha_contestar(sender, items):
     if raros and not (partes or sordos or imagenes):
         atender(sender, {"no_soportado": True})
 
-def waha_evento_estado(p, me=None):
-    """WAHA avisa cuando cambia la conexión: si se cae, te llega un Telegram."""
+def waha_evento_estado(p, me=None, ts=0):
+    """WAHA avisa cuando cambia la conexión: si se cae, te llega un Telegram.
+    Los avisos pueden llegar DESORDENADOS (pasó el 04/12 al despertar el servidor): uno más viejo que el último
+    que ya se usó no cambia nada, así un «se cayó» atrasado no deja a Fer creyendo que está desconectado."""
     try:
         usar(PRINCIPAL)
         estado = str((p or {}).get("status") or "")
         if not estado: return
+        ts = _waha_ts(ts or (p or {}).get("timestamp"))
+        if ts and ts < _WAHA_EST.get("ts", 0):
+            print(">>> WAHA estado viejo (%s), llegó tarde: se ignora" % estado); return
+        if ts: _WAHA_EST["ts"] = ts
         anterior = _WAHA_EST.get("estado") or ""
         _WAHA_EST["estado"] = estado
         if isinstance(me, dict) and me.get("id"):
@@ -4110,8 +4500,8 @@ def waha_evento_estado(p, me=None):
                          "Entrá a %s/whatsapp para ver qué pasó." % (estado, _waha_base()), cada=1800)
         elif estado == "WORKING" and _WAHA_EST.get("avisado"):
             _WAHA_EST["avisado"] = ""
-            _WAHA_AVISOS.pop("caida", None)
-            avisar_telegram("✅ El WhatsApp de Guaranístore volvió a conectarse. Fer ya contesta de nuevo.")
+            _aviso_olvidar("waha:caida")
+            avisar_telegram("✅ El WhatsApp de Guaranístore volvió a conectarse\nFer ya contesta de nuevo.", silencioso=True)
     except Exception as e:
         print(">>> WAHA estado error:", e)
 
@@ -4289,10 +4679,15 @@ async def waha_webhook(request: Request, tareas: BackgroundTasks):
     if me and me.get("id"): _WAHA_EST["yo"] = str(me["id"]).split("@")[0].split(":")[0]
     evento = str(data.get("event") or "")
     payload = data.get("payload") if isinstance(data.get("payload"), dict) else {}
+    ts = _waha_ts(data.get("timestamp"))
     if evento in ("message.any", "message"):
+        # si WhatsApp manda mensajes, está conectado (aunque el último aviso de estado que llegó diga otra cosa)
+        if _WAHA_EST.get("estado") not in ("", "WORKING") and ts > _WAHA_EST.get("ts", 0):
+            print(">>> WAHA: llegó un mensaje, así que está conectado (estado guardado:", _WAHA_EST.get("estado"), ")")
+            tareas.add_task(waha_evento_estado, {"status": "WORKING"}, me, ts)
         tareas.add_task(waha_evento_mensaje, payload)
     elif evento == "session.status":
-        tareas.add_task(waha_evento_estado, payload, me)
+        tareas.add_task(waha_evento_estado, payload, me, ts)
     return {"ok": True}
 
 
@@ -7123,7 +7518,9 @@ def gan_analizar(avisar=False, ojo_max=12):
                  "aviso": "" if vivos else "Todavía no estudié el catálogo de Zappy: tocá «Estudiar Zappy ahora»."}
     _gan_escribir("gan:resultado", resultado)
     _GAN["res_dia"] = hoy
-    if avisar and resultado["top"]: avisar_telegram(_gan_texto_telegram(resultado))
+    if avisar and resultado["top"]:
+        avisar_telegram(_gan_texto_telegram(resultado), botones=[[("🏆 Ver los 10 y armar los anuncios", GAN_SITIO + "/ganadores")]],
+                        html_listo=True)
     if resultado["completo"] and _gan_leer("vig:dia") != hoy:
         try:
             gan_vigilar(avisar=True)
@@ -7132,19 +7529,24 @@ def gan_analizar(avisar=False, ojo_max=12):
     return resultado
 
 def _gan_texto_telegram(r):
-    lineas = ["🏆 Ganadores de hoy — Cazador de Guaranístore"]
-    if r.get("resumen"): lineas += ["", r["resumen"]]
-    for i, p in enumerate(r["top"][:3], 1):
-        lineas += ["", "%d) %s" % (i, p["nombre"]),
-                   "   Costo %s → vendé a %s (te quedan ~%s; podés pagar hasta ~%s de anuncio por pedido)" % (
-                       _gs(p["costo"]), _gs(p["precio"]), _gan_miles(p["margen"]), _gan_miles(p.get("tope") or 0)),
-                   "   " + (p.get("motivo") or "")]
+    """El aviso de los ganadores del día (con formato): los 3 mejores con sus números y el plan de la semana."""
+    medallas = ["🥇", "🥈", "🥉"]
+    filas = []
+    if r.get("clima"): filas += ["🌡️ " + _h(str(r["clima"])[:160])]
+    if r.get("fechas"): filas += ["📅 " + _h(", ".join(str(f) for f in r["fechas"][:3]))]
+    if r.get("resumen"): filas += ["", "<i>%s</i>" % _h(r["resumen"])]
+    for i, p in enumerate(r["top"][:3]):
+        filas += ["", "%s <b>%s</b> · %s pts" % (medallas[i], _h(_tg_corto(p["nombre"], 70)), p.get("puntaje", "?")),
+                  "   💰 Costo Gs. %s → vendé a <b>Gs. %s</b> · te quedan ~%s" % (_gs(p["costo"]), _gs(p["precio"]),
+                                                                             _gan_miles(p["margen"])),
+                  "   💸 podés pagar hasta ~%s de anuncio por pedido" % _gan_miles(p.get("tope") or 0),
+                  "   " + _h(_tg_corto(p.get("motivo"), 220))]
     plan = r.get("plan_semana") or {}
+    pie = ""
     if plan.get("productos"):
-        lineas += ["", "🎯 Para probar esta semana (Gs. %s por día cada uno, 3 días): %s" % (
-            _gs(plan["diario"]), ", ".join(x["nombre"][:40] for x in plan["productos"]))]
-    lineas += ["", "Ver los 10 y armar los anuncios: %s/ganadores" % GAN_SITIO]
-    return "\n".join(lineas)[:3900]
+        pie = "🎯 <b>Para probar esta semana</b> (Gs. %s por día cada uno, 3 días):\n%s" % (
+            _gs(plan["diario"]), "\n".join("   %s %s" % (_h(x.get("emoji") or "•"), _h(_tg_corto(x["nombre"], 50))) for x in plan["productos"]))
+    return _tg_tarjeta("🏆", "Ganadores de hoy", filas, pie, marca="Cazador de Guaranístore")
 
 GAN_ANUNCIO_VERSION = 3          # si cambia lo que arma la IA, los anuncios guardados se rehacen
 
@@ -7665,6 +8067,60 @@ def gan_api_diagnostico(x_clave: str = Header(default="")):
         print(">>> DIAG ganadores:", e)
         return {"error": "No pude revisar ahora: %s" % str(e)[:160]}
 
+# ---------- Telegram: aviso de ejemplo y presentación del bot ----------
+_TG_DESCRIPCION = ("🛍️ Avisos de Guaranístore\n\nAcá te llegan los pedidos nuevos, los comprobantes de pago, los clientes que piden "
+                   "hablar con una persona, las alertas del WhatsApp y los ganadores del día.\n\nCada aviso trae botones para "
+                   "escribirle al cliente, ver la dirección en el mapa o abrir el cazador.")
+_TG_DESC_CORTA = "🛍️ Pedidos, alertas y ganadores de Guaranístore"
+
+def tg_probar():
+    """Revisa el bot, le pone la presentación (solo si no tiene una tuya) y te manda un pedido de EJEMPLO."""
+    n = N()
+    if not (n.telegram_token and n.telegram_chat):
+        return {"ok": False, "error": "Falta cargar TELEGRAM_TOKEN y TELEGRAM_CHAT en Render: sin eso no te llega ningún aviso."}
+    base = "https://api.telegram.org/bot%s/" % n.telegram_token
+    try:
+        r = requests.get(base + "getMe", timeout=10)
+    except Exception:
+        return {"ok": False, "error": "Telegram no responde ahora. Probá de nuevo en un rato."}
+    if r.status_code != 200:
+        return {"ok": False, "error": "El token del bot no sirve (lo borraron o lo cambiaron en @BotFather). Cargá el nuevo en TELEGRAM_TOKEN."}
+    try: bot = "@" + str(((r.json() or {}).get("result") or {}).get("username") or "tu_bot")
+    except Exception: bot = "tu bot"
+    presentacion = ""
+    try:      # si el bot ya tiene una descripción que no es esta (lo usás para otra cosa), no se toca
+        actual = str((((requests.get(base + "getMyDescription", timeout=10).json() or {}).get("result")) or {}).get("description") or "")
+        if not actual or actual.startswith("🛍️ Avisos de"):
+            r1 = requests.post(base + "setMyDescription", json={"description": _TG_DESCRIPCION}, timeout=10)
+            r2 = requests.post(base + "setMyShortDescription", json={"short_description": _TG_DESC_CORTA}, timeout=10)
+            presentacion = "lista" if (r1.status_code == 200 and r2.status_code == 200) else ""
+        else:
+            presentacion = "no_tocada"
+    except Exception as e:
+        print(">>> TELEGRAM presentación:", e)
+    top = ((_gan_leer("gan:resultado") or {}).get("top") or [{}])[0]
+    yo = _WAHA_EST.get("yo") or ""
+    ejemplo = ("[PEDIDO]Producto: %s | Precio: %s | Nombre: Cliente de ejemplo | Ciudad: Asunción | Tel: %s | "
+               "Direccion: Mcal. López y Brasil | Nota: es solo una prueba[/PEDIDO]"
+               % (str(top.get("nombre") or "Producto de ejemplo")[:60].replace("|", " "), int(top.get("precio") or 150000),
+                  ("+" + yo) if yo.isdigit() else "-"))
+    _CANAL.set("whatsapp")
+    aviso, botones = formatear_pedido_tg(ejemplo)
+    ok = avisar_telegram("🧪 <b>EJEMPLO</b> · así te llega un pedido (no es real)\n\n" + aviso, botones=botones, html_listo=True)
+    if not ok:
+        err = _tg_error_guardado(n)
+        return {"ok": False, "bot": bot, "error": "Telegram no aceptó el aviso: %s" % (err.get("detalle") or "sin detalle") +
+                (" · Abrí tu bot en Telegram y tocá «Iniciar»." if "chat" in str(err.get("detalle") or "").lower() else "")}
+    return {"ok": True, "bot": bot, "presentacion": presentacion}
+
+@app.post("/ganadores/api/telegram-prueba")
+def gan_api_telegram_prueba(x_clave: str = Header(default="")):
+    if not _gan_ok(x_clave): return _no_auth()
+    try: return tg_probar()
+    except Exception as e:
+        print(">>> TELEGRAM prueba:", e)
+        return {"ok": False, "error": "No pude probar ahora: %s" % str(e)[:160]}
+
 @app.get("/ganadores/api/resultado")
 def gan_api_resultado(x_clave: str = Header(default="")):
     if not _gan_ok(x_clave): return _no_auth()
@@ -8018,7 +8474,7 @@ def lab_reporte(forzar=False):
     est = lab_estado(fresco=True)
     _gan_escribir("lab:reporte", hoy, ttl=3 * 86400)
     if not est["pruebas"]: return ""
-    lineas = ["🧪 Laboratorio — cómo van tus pruebas"]
+    filas = []
     for p in est["pruebas"]:
         datos = ("%d escribieron desde el anuncio" % p["anuncio"]) if p.get("anuncio") else ("%d preguntaron" % p["consultas"])
         datos += " · %d pidieron" % p["pedidos"]
@@ -8026,12 +8482,12 @@ def lab_reporte(forzar=False):
         if p["gasto"]: datos += " · gastaste %s" % _gan_miles(p["gasto"])
         if p.get("cpc"): datos += " · cada conversación ~%s" % _gs(p["cpc"])
         if p.get("caro"): datos += " · %d dijeron «caro»" % p["caro"]
-        lineas += ["", "%s %s (día %d)" % (p["emoji"], p["nombre"], p["dias"]), "   " + datos, "   " + p["veredicto"]]
-    if any(not p["gasto"] for p in est["pruebas"]):
-        lineas += ["", "Cargá lo que gastaste en anuncios para saber si gana: %s/ganadores" % GAN_SITIO]
-    texto = "\n".join(lineas)[:3900]
-    avisar_telegram(texto)
-    return texto
+        filas += ["", "%s <b>%s</b> (día %d)" % (_h(p["emoji"]), _h(p["nombre"]), p["dias"]), "   " + _h(datos),
+                  "   <i>%s</i>" % _h(p["veredicto"])]
+    pie = "✍️ Cargá lo que gastaste en anuncios para saber si gana." if any(not p["gasto"] for p in est["pruebas"]) else ""
+    texto = _tg_tarjeta("🧪", "Laboratorio: cómo van tus pruebas", filas, pie)
+    avisar_telegram(texto, botones=[[("🧪 Abrir el laboratorio", GAN_SITIO + "/ganadores")]], html_listo=True, silencioso=True)
+    return _tg_plano(texto)
 
 def _vig_toca(avisados, clave, dias, hoy):
     if str(avisados.get(clave) or "") > _gan_dia(dias, hoy): return False
@@ -8098,7 +8554,9 @@ def gan_vigilar(avisar=True):
         historial = (_gan_leer("vig:alertas", []) or []) + [{"dia": hoy, "texto": a} for a in alertas]
         _gan_escribir("vig:alertas", historial[-40:])
         _LAB["estado_ts"] = 0.0
-        if avisar: avisar_telegram("👀 Vigilante de tus productos\n\n" + "\n".join(alertas))
+        if avisar:
+            avisar_telegram(_tg_tarjeta("👀", "Vigilante de tus productos", [_h(a) for a in alertas]),
+                            botones=[[("🏆 Abrir el cazador", GAN_SITIO + "/ganadores")]], html_listo=True)
     if cambio: _lab_refrescar_fer()
     return alertas
 
@@ -8353,10 +8811,12 @@ GAN_HTML = r"""<!doctype html>
 
     <div class="card">
       <h2>🩺 ¿Anda todo?</h2>
-      <p class="suave">Revisa qué versión del código está corriendo y que Zappy, Gemini (también con fotos), Upstash, Airtable y
-        WhatsApp respondan. Usalo cada vez que subas un main.py nuevo.</p>
+      <p class="suave">Revisa qué versión del código está corriendo y que Zappy, Gemini (también con fotos), Upstash, Airtable,
+        WhatsApp y Telegram respondan. Usalo cada vez que subas un main.py nuevo.</p>
       <button id="bDiag" class="grande">Revisar ahora</button>
       <div id="diag"></div>
+      <button id="bTg" class="grande">📨 Mandarme un aviso de prueba a Telegram</button>
+      <div id="tgPrueba" class="suave"></div>
     </div>
 
     <details class="card">
@@ -8814,7 +9274,7 @@ GAN_HTML = r"""<!doctype html>
 
   $('#bDiag').addEventListener('click', async function () {
     var b = $('#bDiag'), caja = $('#diag'); b.disabled = true;
-    caja.innerHTML = cargando('Revisando Zappy, Gemini, Upstash, Airtable y WhatsApp… (medio minuto)');
+    caja.innerHTML = cargando('Revisando Zappy, Gemini, Upstash, Airtable, WhatsApp y Telegram… (medio minuto)');
     try {
       var d = await api('/ganadores/api/diagnostico', 'POST');
       if (d.error) caja.innerHTML = '<p class="mal">' + esc(d.error) + '</p>';
@@ -8823,6 +9283,17 @@ GAN_HTML = r"""<!doctype html>
           return '<div class="fila"><span>' + (c.estado === 'ok' ? '✅' : '❌') + '</span><div class="grow"><b>' + esc(c.nombre) + '</b><div class="suave">' + esc(c.detalle) + '</div></div></div>';
         }).join('');
     } catch (e) { if (e.message !== 'clave') caja.innerHTML = '<p class="mal">No pude revisar. Probá de nuevo en un rato.</p>'; }
+    b.disabled = false;
+  });
+  $('#bTg').addEventListener('click', async function () {
+    var b = $('#bTg'), caja = $('#tgPrueba'); b.disabled = true; caja.textContent = 'Mandando…';
+    try {
+      var d = await api('/ganadores/api/telegram-prueba', 'POST');
+      if (!d.ok) caja.innerHTML = '<p class="mal">' + esc(d.error || 'No salió.') + '</p>';
+      else caja.innerHTML = '<p>✅ Listo: fijate en Telegram (' + esc(d.bot || 'tu bot') + '). Es un pedido de EJEMPLO, no lo cargues.' +
+        (d.presentacion === 'lista' ? ' También le puse la presentación al bot.' :
+         d.presentacion === 'no_tocada' ? ' La presentación del bot no la toqué porque ya tenía una tuya.' : '') + '</p>';
+    } catch (e) { if (e.message !== 'clave') caja.innerHTML = '<p class="mal">No pude probar. Probá de nuevo en un rato.</p>'; }
     b.disabled = false;
   });
   $('#bEstudiar').addEventListener('click', estudiar);
@@ -8867,8 +9338,10 @@ GAN_HTML = r"""<!doctype html>
 """
 
 
-@app.get("/")
+@app.api_route("/", methods=["GET", "HEAD"])
 def inicio():
+    # HEAD también: los despertadores (UptimeRobot, cron-job.org) suelen tocar la portada con HEAD; antes daba 405
+    # (pasó el 04/12) y el despertador lo marcaba como caído.
     return {"estado": "Fer esta prendido y esperando mensajes", "version": VERSION_APP}
 
 @app.api_route("/ping", methods=["GET", "HEAD"])
