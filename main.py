@@ -136,7 +136,7 @@ WAHA_API_KEY  = os.environ.get("WAHA_API_KEY", "").strip()
 WAHA_SESSION  = re.sub(r"[^A-Za-z0-9_-]", "", os.environ.get("WAHA_SESSION", "")) or "default"
 WAHA_ACTIVO   = bool(WAHA_URL and WAHA_API_KEY)
 
-VERSION_APP = "v6.2 · 04/12/2026"          # cambiala en cada versión: así sabés si Render corre la nueva
+VERSION_APP = "v6.3 · 04/12/2026"          # cambiala en cada versión: así sabés si Render corre la nueva
 
 TABLA_CONVERS  = "Conversaciones"
 TABLA_PEDIDOS  = "Pedidos"
@@ -651,6 +651,7 @@ def guardar(sender, rol, mensaje, canal=None):
     # Además guarda en Airtable (solo para el visor de Charlas del panel): en segundo plano y de a 10 por llamada,
     # así Fer no espera a Airtable para contestar y se gastan muchas menos llamadas del plan gratis.
     if rol == "dueno": linea = "[bot] 👤 " + mensaje      # en el panel se ve como respuesta de la tienda
+    if rol == "user": _dia_anotar_mensaje(sender)       # para «Tu día»: cuánta gente escribió hoy
     _at_charla({"contact_id": sender, "canal": canal, "mensaje_entrante": linea})
 
 # ---------- copia de las charlas en Airtable, en lotes ----------
@@ -1329,7 +1330,7 @@ def total_con_envio(precio, ciudad):
         base += envio_interior_actual()
     return base
 
-def formatear_pedido_tg(resumen):
+def formatear_pedido_tg(resumen, recuperado=""):
     """(aviso, botones) del pedido nuevo para Telegram: lo importante arriba y botones para escribirle y ver la dirección."""
     d = _parsear(resumen)
     total = total_con_envio(d["precio"], d["ciudad"])
@@ -1345,6 +1346,8 @@ def formatear_pedido_tg(resumen):
              _tg_fila("📝", "Nota", d["nota"]) if d.get("nota") else None]
     pie = "🕒 %s hs · %s" % (_h(ahora()), "💬 entró por WhatsApp" if por_wa else "💙 entró por Messenger")
     if wa: pie += " · <a href=\"%s\">%s</a>" % (wa, _h(wa.replace("https://", "")))
+    if recuperado == "manual": pie += "\n🔁 <b>Recuperado</b>: le escribiste desde «Tu día» 💪"
+    elif recuperado == "auto": pie += "\n🔁 <b>Recuperado</b> por el seguimiento de Fer 💪"
     pie += "\n👉 <b>Cargalo en Zappy</b> para confirmarlo."
     botones = [[("💬 Escribirle", wa), ("🗺️ Ver en el mapa", _tg_mapa(d["direccion"], d["ciudad"]))]]
     if por_wa and N().principal and WAHA_ACTIVO: botones.append([("📋 Ver la charla en /whatsapp", GAN_SITIO + "/whatsapp")])
@@ -1440,8 +1443,10 @@ def revisar_pedido(sender, respuesta):
     recientes = _pedidos_recientes(sender)
     previo = next((p for p in reversed(recientes) if _mismo_producto(p.get("campos", {}).get("Producto", ""), d["producto"])), None)
     if not previo:
-        aviso, botones = formatear_pedido_tg(respuesta)
+        recuperado = _dia_recuperado(sender)
+        aviso, botones = formatear_pedido_tg(respuesta, recuperado)
         avisar_telegram(aviso, botones=botones, html_listo=True)
+        _dia_anotar_pedido(d, total_con_envio(d["precio"], d["ciudad"]), sender, recuperado)
         enviar_whatsapp(formatear_pedido_whatsapp(respuesta))
         rid = guardar_pedido(respuesta, sender)
         gan_medir_pedido(respuesta, sender)                   # laboratorio: un pedido más de ese producto
@@ -1948,6 +1953,7 @@ def registrar_anuncio(sender, texto):
         if m:
             anuncio = " ".join(m.group(1).split())
             f = _producto_de_anuncio(anuncio)
+            _dia_anotar_anuncio(sender, (f or {}).get("nombre") or "")
             if f and N().principal:
                 clave = _lab_clave(f)
                 if clave:
@@ -2848,6 +2854,14 @@ def _diagnostico(avisar="", extra=False, profundo=False):
             for c in _gan_diagnostico(profundo): checks.append(c)
         except Exception as e:
             add("Cazador de ganadores", False, "Error al revisarlo: " + str(e)[:120])
+
+    # 3e) DESPERTADOR (el servidor gratis se duerme a los 15 min sin visitas)
+    if n.principal:
+        h = _despertador_horas()
+        add("Despertador", True,
+            ("Activo de %d a %d h: el servidor no se duerme y Fer contesta al toque (usa ~%d h por día de las 750 gratis "
+             "del mes)." % (h[0], h[1], h[1] - h[0])) if (h and os.environ.get("RENDER")) else
+            "Apagado: a los 15 min sin mensajes el servidor se duerme y el primer cliente espera ~1 min.")
 
     # 3f) TELEGRAM (por donde te llegan los pedidos y las alertas)
     if n.telegram_token or n.telegram_chat or n.principal:
@@ -4343,6 +4357,11 @@ def _waha_mensaje_mio(p, sender, chat, tel, mid):
     if str(p.get("source") or "").lower() == "api": return
     if _waha_es_de_fer(chat, mid, p.get("body"), bool(p.get("hasMedia"))): return
     texto = str(p.get("body") or "").strip() or "(mandaste un archivo)"
+    if _dia_es_seguimiento(sender, texto):
+        guardar(sender, "dueno", texto, canal="whatsapp")
+        _waha_ficha(sender, chat=chat, tel=tel, ultimo=texto, rol="vos")
+        print(">>> WAHA: mandaste el mensaje de «Tu día» a", sender, "→ Fer sigue atento a la respuesta")
+        return
     horas = _waha_horas_pausa()
     c = _waha_cancelar_cola(sender)
     if c: _waha_guardar_items(sender, c["items"])          # lo que el cliente dijo justo antes, en orden
@@ -5985,7 +6004,7 @@ def _gan_estado(fresco=False):
     return _GAN["estado"]
 
 _GAN_CFG_BASE = {"auto": True, "telegram": True, "costo_min": 20000, "costo_max": 250000,
-                 "vigilar": True, "auto_pausar": True, "reporte": True,
+                 "vigilar": True, "auto_pausar": True, "reporte": True, "dia": True,
                  "entrega": 70,          # de cada 100 pedidos, cuántos reciben y pagan (contra entrega en PY: suele ser 55-80)
                  "fallido": 20000,       # lo que perdés cuando no reciben (flete de vuelta u otro cargo). 0 si no te cobran nada
                  "presupuesto": 60000}   # lo que podés gastar por día en anuncios de prueba (se reparte en el plan de la semana)
@@ -5999,12 +6018,12 @@ def gan_cfg(fresco=False):
     return dict(_GAN["cfg"])
 
 def gan_cfg_guardar(auto=None, telegram=None, costo_min=None, costo_max=None, vigilar=None, auto_pausar=None, reporte=None,
-                    entrega=None, fallido=None, presupuesto=None):
+                    entrega=None, fallido=None, presupuesto=None, dia=None):
     c = gan_cfg(fresco=True)
     si = lambda v: str(v).strip().lower() in ("1", "true", "si", "sí", "on")
     if auto not in (None, ""): c["auto"] = si(auto)
     if telegram not in (None, ""): c["telegram"] = si(telegram)
-    for clave, valor in (("vigilar", vigilar), ("auto_pausar", auto_pausar), ("reporte", reporte)):
+    for clave, valor in (("vigilar", vigilar), ("auto_pausar", auto_pausar), ("reporte", reporte), ("dia", dia)):
         if valor not in (None, ""): c[clave] = si(valor)
     if costo_min not in (None, ""): c["costo_min"] = max(0, min(5000000, _solo_numero(costo_min)))
     if costo_max not in (None, ""): c["costo_max"] = max(10000, min(10000000, _solo_numero(costo_max)))
@@ -7967,6 +7986,267 @@ if GAN_MOTOR:
     threading.Thread(target=_gan_motor, name="cazador-ganadores", daemon=True).start()
 
 
+# ============================================================
+# TU DÍA: cuánta gente escribió, cuántos pidieron, quiénes quedaron colgados (para recuperarlos con un toque),
+# el resumen de la noche por Telegram y el despertador que no deja dormir al servidor de día.
+# ============================================================
+DIA_RESUMEN_HORA = (21, 30)          # a esta hora (de Paraguay) llega el resumen, si hubo movimiento
+DIA_RECUPERAR_H = (0.5, 30)          # «para recuperar»: Fer habló último hace entre media hora y 30 h
+DESPERTADOR = (os.environ.get("DESPERTADOR", "7-24") or "").strip().lower()
+_DIA = {"ping": 0.0}
+_DIA_SUENO = threading.Event()
+_DIAS_SEMANA = ["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"]
+
+def _dia_k(que, fecha=None):
+    return "dia:%s:%s:%s" % (N().id, que, fecha or _hoy())
+
+def _dia_anotar_mensaje(sender):
+    """Un mensaje más de un cliente hoy (de cualquier canal)."""
+    try:
+        kg, km = _dia_k("gente"), _dia_k("msjs")
+        _upstash_varios([["SADD", kg, str(sender)[:80]], ["EXPIRE", kg, str(40 * 86400)],
+                         ["INCR", km], ["EXPIRE", km, str(40 * 86400)]])
+    except Exception as e:
+        print(">>> DÍA anotar:", e)
+
+def _dia_anotar_anuncio(sender, producto):
+    """Un cliente que entró hoy tocando un anuncio (y de qué producto era)."""
+    try:
+        k = _dia_k("anuncios")
+        _upstash_varios([["HSET", k, str(sender)[:80], (str(producto or "").strip() or "anuncio sin producto")[:80]],
+                         ["EXPIRE", k, str(40 * 86400)]])
+    except Exception as e:
+        print(">>> DÍA anuncio:", e)
+
+def _dia_recuperado(sender):
+    """"manual" si le escribiste vos desde «Tu día», "auto" si fue el seguimiento de Fer, "" si llegó solo."""
+    res = _upstash_varios([["GET", "seg:manual:" + str(sender)], ["EXISTS", "waha:segpend:" + str(sender)]]) or [None, 0]
+    return "manual" if res[0] else ("auto" if res[1] else "")
+
+def _dia_anotar_pedido(d, total, sender, recuperado=""):
+    try:
+        k = _dia_k("pedidos")
+        fila = {"producto": str(d.get("producto") or "")[:80], "total": int(total or 0), "ciudad": str(d.get("ciudad") or "")[:40],
+                "canal": _CANAL.get() or "", "ts": int(time.time()), "recuperado": recuperado}
+        cmds = [["RPUSH", k, json.dumps(fila, ensure_ascii=False)], ["EXPIRE", k, str(40 * 86400)]]
+        if recuperado:
+            kr = _dia_k("recuperados"); cmds += [["INCR", kr], ["EXPIRE", kr, str(40 * 86400)]]
+        _upstash_varios(cmds)
+    except Exception as e:
+        print(">>> DÍA pedido:", e)
+
+def _dia_fecha_txt(fecha):
+    try:
+        d = datetime.strptime(fecha, "%Y%m%d")
+        return "%s %d/%d" % (_DIAS_SEMANA[d.weekday()], d.day, d.month)
+    except Exception:
+        return fecha
+
+def _dia_hace(horas):
+    horas = float(horas or 0)
+    return ("%d min" % max(1, round(horas * 60))) if horas < 1 else ("%d h" % round(horas))
+
+def _dia_nombre_corto(nombre):
+    """El primer nombre de WhatsApp si parece un nombre de verdad ("" si es un emoji, un negocio o un número)."""
+    p = (str(nombre or "").strip().split() or [""])[0]
+    return p[:1].upper() + p[1:].lower() if re.fullmatch(r"[A-Za-zÁÉÍÓÚÑáéíóúñÜü]{2,15}", p) else ""
+
+def _dia_tel_lindo(tel):
+    d = re.sub(r"\D", "", str(tel or ""))
+    if d.startswith("595") and len(d) == 12: return "0%s %s %s" % (d[3:6], d[6:9], d[9:])
+    return ("+" + d) if d else ""
+
+def _dia_nombres_catalogo():
+    try: return {_lab_clave(f): str(f.get("nombre") or f.get("producto") or "") for f in catalogo_para_fer()}
+    except Exception: return {}
+
+def _dia_texto_seguimiento(nombre, producto):
+    """El mensaje que va listo en tu WhatsApp para retomar con un cliente (lo mandás vos, con un toque)."""
+    hola = ("¡Hola %s! 😊" % nombre) if nombre else "¡Hola! 😊"
+    por = (" por lo que consultaste (%s)" % _gan_recortar(producto, 32)) if producto else ""
+    return ("%s Te escribo de %s%s. ¿Te quedó alguna duda? Si querés dejamos listo tu pedido: te llega a tu casa y "
+            "pagás al recibir." % (hola, N().nombre, por))
+
+def _dia_aplastar(t):
+    return re.sub(r"\s+", "", _norm(t))[:30]
+
+def _dia_es_seguimiento(sender, texto):
+    """¿Mandaste el mensaje listo de «Tu día»? Entonces Fer no se calla: cuando el cliente responda, sigue él."""
+    try:
+        sug = _upstash(["GET", "seg:sugerido:" + str(sender)])
+        if not sug or len(str(sug)) < 15 or not _dia_aplastar(texto).startswith(str(sug)[:20]): return False
+        ks = _dia_k("seguimientos")
+        _upstash_varios([["SET", "seg:manual:" + str(sender), str(int(time.time())), "EX", str(3 * 86400)],
+                         ["DEL", "seg:sugerido:" + str(sender)], ["INCR", ks], ["EXPIRE", ks, str(40 * 86400)]])
+        return True
+    except Exception as e:
+        print(">>> DÍA seguimiento:", e); return False
+
+def _dia_recuperar(maximo=6, ahora_ts=None):
+    """Charlas de WhatsApp donde el cliente preguntó y dejó de responder (Fer habló último), sin pedido, sin pausa, sin
+    que le hayas escrito y sin un «no gracias»: con el mensaje listo para que les escribas vos con un toque."""
+    if not (WAHA_ACTIVO and N().principal): return []
+    ahora_ts = ahora_ts or time.time()
+    desde, hasta = ahora_ts - DIA_RECUPERAR_H[1] * 3600, ahora_ts - DIA_RECUPERAR_H[0] * 3600
+    ids = [str(x) for x in (_upstash(["ZREVRANGEBYSCORE", "waha:charlas", str(int(hasta)), str(int(desde)), "LIMIT", "0", "40"]) or [])]
+    if not ids: return []
+    cmds = []
+    for i in ids: cmds += [["HGETALL", "waha:info:" + i], ["EXISTS", "waha:pausa:" + i], ["EXISTS", "seg:manual:" + i]]
+    res = _upstash_varios(cmds) or []
+    cand = []
+    for k, i in enumerate(ids):
+        if len(res) < 3 * k + 3: break
+        plano = res[3 * k] or []
+        info = {str(plano[j]): str(plano[j + 1]) for j in range(0, len(plano) - 1, 2)}
+        if res[3 * k + 1] or res[3 * k + 2] or info.get("rol") != "fer": continue
+        horas = (ahora_ts - _solo_numero(info.get("ts"))) / 3600.0
+        if DIA_RECUPERAR_H[0] <= horas <= DIA_RECUPERAR_H[1]: cand.append((i, info, horas))
+    if not cand: return []
+    cmds = []
+    for i, _, _ in cand:
+        cmds += [["LRANGE", N().clave_historial(i), "-10", "-1"], ["GET", _clave_pedidos(i)], ["GET", "lab:quien:" + i[:80]]]
+    res = _upstash_varios(cmds) or []
+    nombres = _dia_nombres_catalogo()
+    salida = []
+    for k, (i, info, horas) in enumerate(cand):
+        if len(res) < 3 * k + 3: break
+        clientes = [str(x)[7:] for x in (res[3 * k] or []) if str(x).startswith("[user] ")]
+        if not clientes: continue
+        ultimo = clientes[-1].strip()
+        if _RE_NO_SEGUIR.search(_norm(ultimo)) or ultimo.startswith("📛"): continue
+        try: compro = any(time.time() - float(p.get("ts") or 0) < PEDIDO_VENTANA for p in json.loads(res[3 * k + 1] or "[]"))
+        except Exception: compro = False
+        if compro: continue
+        producto = nombres.get(str(res[3 * k + 2] or ""), "")
+        nombre = _dia_nombre_corto(info.get("nombre"))
+        tel = info.get("tel") or (i if i.isdigit() else "")
+        texto = _dia_texto_seguimiento(nombre, producto)
+        wa = _tg_wa(tel)
+        salida.append({"id": i, "nombre": nombre or _dia_tel_lindo(tel) or "Cliente", "horas": round(horas, 1),
+                       "ultimo": _tapar_sensibles(ultimo)[:120], "producto": _gan_recortar(producto, 40) if producto else "",
+                       "texto": texto, "wa": (wa + "?text=" + quote(texto)) if wa else ""})
+        if len(salida) >= maximo: break
+    if salida:          # para reconocer tu mensaje cuando lo mandes desde el celu
+        _upstash_varios([["SET", "seg:sugerido:" + s["id"], _dia_aplastar(s["texto"]), "EX", str(3 * 86400)] for s in salida])
+    return salida
+
+def resumen_dia(fecha=None, recuperar=True):
+    """Los números de un día (hoy si no se dice) y, si se pide, quiénes quedaron para recuperar."""
+    n = N()
+    fecha = fecha or _hoy()
+    res = _upstash_varios([["SMEMBERS", _dia_k("gente", fecha)], ["GET", _dia_k("msjs", fecha)],
+                           ["LRANGE", _dia_k("pedidos", fecha), "0", "-1"], ["SCARD", "waha:nuevos:" + fecha],
+                           ["GET", _dia_k("seguimientos", fecha)], ["GET", _dia_k("recuperados", fecha)],
+                           ["HGETALL", _dia_k("anuncios", fecha)]]) or [None] * 7
+    gente = [str(x) for x in (res[0] or [])]
+    pedidos = []
+    for x in res[2] or []:
+        try: pedidos.append(json.loads(x))
+        except Exception: pass
+    anuncios = {}
+    plano = res[6] or []
+    for j in range(1, len(plano), 2):
+        nom = _gan_recortar(str(plano[j]), 28)
+        anuncios[nom] = anuncios.get(nom, 0) + 1
+    r = {"fecha": fecha, "fecha_txt": _dia_fecha_txt(fecha), "personas": len(gente), "mensajes": int(res[1] or 0),
+         "nuevas_wa": int(res[3] or 0) if (WAHA_ACTIVO and n.principal) else 0, "pedidos": len(pedidos),
+         "total": sum(int(p.get("total") or 0) for p in pedidos), "lista_pedidos": pedidos[-6:], "anuncios": anuncios,
+         "seguimientos": int(res[4] or 0), "recuperados": int(res[5] or 0)}
+    r["anuncios_txt"] = " · ".join("%s %d" % (k, v) for k, v in sorted(anuncios.items(), key=lambda x: -x[1])[:4])
+    r["tasa"] = ("1 de cada %d terminó en pedido" % max(1, int(round(r["personas"] / float(r["pedidos"]))))
+                 if r["personas"] and r["pedidos"] else "")
+    r["recuperar"] = _dia_recuperar() if recuperar else []
+    return r
+
+def _dia_tarjeta_tg(r, titulo="Tu día"):
+    """(aviso, botones) del resumen del día para Telegram."""
+    gs = lambda v: f"{int(v or 0):,}".replace(",", ".")
+    filas = ["📅 %s%s" % (_h(r["fecha_txt"]), (" · hasta las %02d:%02d" % DIA_RESUMEN_HORA) if titulo == "Tu día" else ""), ""]
+    linea = "👥 <b>%d</b> %s" % (r["personas"], "persona te escribió" if r["personas"] == 1 else "personas te escribieron")
+    if r.get("nuevas_wa"): linea += " · %d nueva%s por WhatsApp" % (r["nuevas_wa"], "" if r["nuevas_wa"] == 1 else "s")
+    filas.append(linea)
+    if r["pedidos"]:
+        filas.append("🛍️ <b>%d pedido%s</b> · Gs. %s" % (r["pedidos"], "" if r["pedidos"] == 1 else "s", gs(r["total"])))
+        for p in r["lista_pedidos"][-4:]:
+            filas.append("      • %s%s" % (_h(_tg_corto(p.get("producto") or "Producto", 40)),
+                                           (" (%s)" % _h(p["ciudad"])) if p.get("ciudad") else ""))
+    else:
+        filas.append("🛍️ Ningún pedido hoy")
+    if r.get("anuncios_txt"): filas.append("📣 De anuncios: " + _h(r["anuncios_txt"]))
+    if r.get("tasa"): filas.append("🎯 " + _h(r["tasa"]))
+    if r.get("recuperados"):
+        filas.append("🔁 <b>%d recuperado%s</b> con un mensaje tuyo o de Fer 💪" % (r["recuperados"], "" if r["recuperados"] == 1 else "s"))
+    rec = (r.get("recuperar") or [])[:4]
+    pie, botones = "", []
+    if rec:
+        pie = ("🔁 <b>Para recuperar</b> (preguntaron y dejaron de responder):\n" +
+               "\n".join("• <b>%s</b> · hace %s: «%s»" % (_h(c["nombre"]), _dia_hace(c["horas"]), _h(_tg_corto(c["ultimo"], 60)))
+                         for c in rec) +
+               "\n👉 Tocá su botón: se abre tu WhatsApp con el mensaje listo. Cuando te responda, Fer sigue la charla.")
+        btns = [("💬 " + _tg_corto(c["nombre"], 18), c["wa"]) for c in rec if c.get("wa")]
+        botones = [btns[i:i + 2] for i in range(0, len(btns), 2)]
+    botones.append([("📊 Ver tu día completo", GAN_SITIO + "/ganadores")])
+    return _tg_tarjeta("🌙", titulo, filas, pie, marca=N().nombre), botones
+
+def _despertador_horas():
+    m = re.fullmatch(r"(\d{1,2})\s*-\s*(\d{1,2})", DESPERTADOR)
+    if not m: return None                                  # "0", "no" o vacío: apagado
+    a, b = int(m.group(1)), int(m.group(2))
+    return (a, b) if 0 <= a < b <= 24 else None
+
+def _despertador_toca(ahora=None):
+    h = _despertador_horas()
+    if not h or not os.environ.get("RENDER"): return False   # solo hace falta en el servidor gratis de Render
+    ahora = ahora or datetime.now(AR)
+    return h[0] <= ahora.hour + ahora.minute / 60.0 < h[1]
+
+def _dia_tick(ahora=None):
+    """Cada 5 minutos: el despertador (de día) y el resumen de la noche (o, si el servidor durmió, el de ayer a la mañana)."""
+    usar(PRINCIPAL)
+    ahora = ahora or datetime.now(AR)
+    if _despertador_toca(ahora) and time.time() - _DIA["ping"] >= 540:
+        _DIA["ping"] = time.time()
+        try: requests.get(GAN_SITIO + "/ping", timeout=20)        # una visita cada 9-10 min: Render no lo duerme
+        except Exception as e: print(">>> DESPERTADOR:", e)
+    if not gan_cfg().get("dia", True): return None
+    if (ahora.hour, ahora.minute) >= DIA_RESUMEN_HORA: fecha, titulo = ahora.strftime("%Y%m%d"), "Tu día"
+    elif 7 <= ahora.hour < 12: fecha, titulo = (ahora - timedelta(days=1)).strftime("%Y%m%d"), "Tu día de ayer"
+    else: return None
+    marca = _dia_k("enviado", fecha)
+    if _upstash(["EXISTS", marca]): return None
+    r = resumen_dia(fecha, recuperar=False)
+    if not (r["personas"] or r["pedidos"]):                  # día sin movimiento: no te molesta
+        if titulo != "Tu día": _upstash(["SET", marca, "0", "EX", str(3 * 86400)])   # (a la noche puede escribir alguien todavía)
+        return None
+    if _upstash(["SET", marca, "1", "NX", "EX", str(3 * 86400)]) != "OK": return None
+    r["recuperar"] = _dia_recuperar()
+    aviso, botones = _dia_tarjeta_tg(r, titulo)
+    avisar_telegram(aviso, botones=botones, html_listo=True)
+    return r
+
+def _dia_motor():
+    _DIA_SUENO.wait(45)
+    while True:
+        try: contextvars.Context().run(_dia_tick)
+        except Exception as e: print(">>> TU DÍA motor:", e)
+        _DIA_SUENO.wait(300)
+
+if os.environ.get("DIA_MOTOR", "1").strip() != "0":
+    threading.Thread(target=_dia_motor, name="tu-dia", daemon=True).start()
+
+@app.get("/ganadores/api/dia")
+def gan_api_dia(x_clave: str = Header(default="")):
+    if not _gan_ok(x_clave): return _no_auth()
+    try:
+        ayer = (datetime.now(AR) - timedelta(days=1)).strftime("%Y%m%d")
+        h = _despertador_horas()
+        return {"hoy": resumen_dia(), "ayer": resumen_dia(ayer, recuperar=False), "resumen_hora": "%02d:%02d" % DIA_RESUMEN_HORA,
+                "despertador": ("%d a %d h" % h) if (h and os.environ.get("RENDER")) else ""}
+    except Exception as e:
+        print(">>> TU DÍA api:", e)
+        return {"error": "No pude armar tu día ahora."}
+
+
 # ---------- ¿anda el cazador? (para el diagnóstico) ----------
 def _gan_diagnostico(profundo=False):
     """Siempre: si Zappy lo frena y si termina de estudiar. Con profundo: lee de verdad un producto de Zappy (por si cambió
@@ -8134,10 +8414,10 @@ def gan_api_anuncio(id: str = "", otra: str = "", x_clave: str = Header(default=
 @app.post("/ganadores/api/config")
 def gan_api_config(auto: str = "", telegram: str = "", costo_min: str = "", costo_max: str = "", vigilar: str = "",
                    auto_pausar: str = "", reporte: str = "", entrega: str = "", fallido: str = "", presupuesto: str = "",
-                   x_clave: str = Header(default="")):
+                   dia: str = "", x_clave: str = Header(default="")):
     if not _gan_ok(x_clave): return _no_auth()
     return gan_cfg_guardar(auto, telegram, costo_min, costo_max, vigilar, auto_pausar, reporte,
-                           entrega=entrega, fallido=fallido, presupuesto=presupuesto)
+                           entrega=entrega, fallido=fallido, presupuesto=presupuesto, dia=dia)
 
 @app.get("/ganadores")
 def gan_pagina():
@@ -8722,6 +9002,19 @@ GAN_HTML = r"""<!doctype html>
   .sep-fila { display:grid; grid-template-columns:1fr 64px; gap:8px; font-size:13px; padding:3px 0; }
   .sep-fila b.mas { color:#86efac; text-align:right; }
   .sep-fila b.menos { color:#fca5a5; text-align:right; }
+  .boton.chico { padding:7px 11px; font-size:13px; white-space:nowrap; }
+  .boton.wa { background:#14532d; border-color:#22c55e; color:#fff; font-weight:600; }
+  #cDia { border-color:#3b4f7a; background:linear-gradient(180deg,#16213a,var(--tarjeta)); }
+  .dia-num { display:grid; grid-template-columns:repeat(3,1fr); gap:6px; margin:10px 0 6px; }
+  .dia-num div { background:var(--campo); border:1px solid var(--borde); border-radius:12px; padding:9px 6px; text-align:center; }
+  .dia-num b { display:block; font-size:24px; line-height:1.15; }
+  .dia-num span { font-size:12px; color:var(--suave); }
+  .dia-num .ok b { color:#86efac; }
+  .dia-num .plata b { font-size:17px; padding-top:5px; color:var(--oro); }
+  .flecha-up { color:#86efac; font-size:12px; } .flecha-down { color:#fca5a5; font-size:12px; }
+  .lead { display:flex; align-items:center; gap:10px; padding:10px 0; border-bottom:1px solid #1b2640; }
+  .lead:last-child { border-bottom:0; }
+  .lead .quien { font-weight:600; } .lead .dijo { color:var(--suave); font-size:13px; margin-top:2px; }
 </style>
 </head>
 <body>
@@ -8744,6 +9037,11 @@ GAN_HTML = r"""<!doctype html>
       <a class="boton" href="/whatsapp" title="WhatsApp">💬</a>
     </header>
     <div id="alerta" class="alerta hidden"></div>
+
+    <div id="cDia" class="card">
+      <h2>📊 Tu día</h2>
+      <div id="dia"><div class="cargando"><div class="spin"></div>Juntando los números de hoy…</div></div>
+    </div>
 
     <div class="card">
       <h2>📚 Catálogo de Zappy</h2>
@@ -8794,6 +9092,8 @@ GAN_HTML = r"""<!doctype html>
         <div class="grow">Pausar solo lo que se agota<div class="suave">Fer deja de ofrecerlo y lo vuelve a ofrecer cuando hay stock.</div></div></div>
       <div class="ajuste"><label class="switch"><input id="cfgRep" type="checkbox"><span class="pista"></span></label>
         <div class="grow">Resumen de pruebas a la noche<div class="suave">Por Telegram, desde las 21 h.</div></div></div>
+      <div class="ajuste"><label class="switch"><input id="cfgDia" type="checkbox"><span class="pista"></span></label>
+        <div class="grow">Resumen de tu día a la noche<div class="suave">Por Telegram a las 21:30, con quiénes recuperar. Solo si hubo movimiento.</div></div></div>
       <div class="dos">
         <div><label for="cfgMin">Costo mínimo (Gs.)</label><input id="cfgMin" inputmode="numeric"></div>
         <div><label for="cfgMax">Costo máximo (Gs.)</label><input id="cfgMax" inputmode="numeric"></div>
@@ -8911,7 +9211,7 @@ GAN_HTML = r"""<!doctype html>
     $('#txtEntrega').textContent = en.real ? '✅ Para las cuentas uso tus pedidos reales: ' + en.fuente + ' → ' + en.tasa + ' de cada 100.'
       : 'Para las cuentas uso ' + (en.tasa || c.entrega || 70) + ' de cada 100 hasta que tengas 10 pedidos cerrados en Airtable (Entregado/Pagado o Cancelado); ahí paso a usar tu número real.';
     $('#cfgAuto').checked = !!c.auto; $('#cfgTg').checked = !!c.telegram;
-    $('#cfgVig').checked = !!c.vigilar; $('#cfgPausa').checked = !!c.auto_pausar; $('#cfgRep').checked = !!c.reporte;
+    $('#cfgVig').checked = !!c.vigilar; $('#cfgPausa').checked = !!c.auto_pausar; $('#cfgRep').checked = !!c.reporte; $('#cfgDia').checked = c.dia !== false;
     var cl = e.clima || {};
     var notas = (e.temporada && e.temporada.notas) || [];
     var nt = notas.join(' · ');
@@ -9188,6 +9488,42 @@ GAN_HTML = r"""<!doctype html>
   }
   function cargarLab() { return api('/ganadores/api/lab').then(pintarLab).catch(function () {}); }
 
+  function hace(h) { h = +h || 0; return h < 1 ? Math.max(1, Math.round(h * 60)) + ' min' : Math.round(h) + ' h'; }
+  function compara(hoy, ayer) {
+    if (ayer == null || hoy === ayer) return '';
+    return hoy > ayer ? ' <span class="flecha-up">▲ ' + (hoy - ayer) + '</span>' : ' <span class="flecha-down">▼ ' + (ayer - hoy) + '</span>';
+  }
+  function pintarDia(d) {
+    var caja = $('#dia');
+    if (!d || d.error || !d.hoy) { caja.innerHTML = '<p class="suave">' + esc((d && d.error) || 'No pude armar tu día ahora.') + '</p>'; return; }
+    var h = d.hoy, a = d.ayer || {};
+    var html = '<div class="dia-num">' +
+      '<div><b>' + gs(h.personas) + compara(h.personas, a.personas) + '</b><span>te escribieron</span></div>' +
+      '<div class="ok"><b>' + gs(h.pedidos) + compara(h.pedidos, a.pedidos) + '</b><span>' + (h.pedidos === 1 ? 'pedido' : 'pedidos') + '</span></div>' +
+      '<div class="plata"><b>' + (h.total ? 'Gs. ' + gs(h.total) : '—') + '</b><span>vendido hoy</span></div></div>';
+    var extra = [];
+    if (h.nuevas_wa) extra.push(gs(h.nuevas_wa) + ' charla' + (h.nuevas_wa === 1 ? '' : 's') + ' nueva' + (h.nuevas_wa === 1 ? '' : 's') + ' en WhatsApp');
+    if (h.anuncios_txt) extra.push('📣 de anuncios: ' + h.anuncios_txt);
+    if (h.tasa) extra.push('🎯 ' + h.tasa);
+    if (h.recuperados) extra.push('🔁 ' + h.recuperados + ' recuperado' + (h.recuperados === 1 ? '' : 's') + ' 💪');
+    if (extra.length) html += '<p class="suave">' + extra.map(esc).join(' · ') + '</p>';
+    html += '<p class="suave">Ayer (' + esc(a.fecha_txt || '') + '): ' + gs(a.personas || 0) + ' te escribieron, ' + gs(a.pedidos || 0) +
+            ' pedido' + (a.pedidos === 1 ? '' : 's') + (a.total ? ' · Gs. ' + gs(a.total) : '') + '.</p>';
+    var rec = h.recuperar || [];
+    html += '<h3>🔁 Para recuperar' + (rec.length ? ' (' + rec.length + ')' : '') + '</h3>';
+    if (!rec.length) html += '<p class="suave">Nadie quedó colgado ✨ Acá aparecen los que preguntaron y dejaron de responder (entre media hora y 30 h), para que les escribas con un toque.</p>';
+    rec.forEach(function (c) {
+      html += '<div class="lead"><div class="grow"><div class="quien">' + esc(c.nombre) + ' <span class="suave">· hace ' + hace(c.horas) + '</span></div>' +
+              '<div class="dijo">«' + esc(c.ultimo) + '»' + (c.producto ? ' · ' + esc(c.producto) : '') + '</div></div>' +
+              (c.wa ? '<a class="boton chico wa" href="' + esc(c.wa) + '" target="_blank" rel="noopener">💬 Escribirle</a>'
+                    : '<a class="boton chico" href="/whatsapp">Ver charla</a>') + '</div>';
+    });
+    if (rec.length) html += '<p class="suave">Se abre tu WhatsApp con el mensaje listo: solo tocás enviar. Cuando te responda, Fer sigue la charla y le toma el pedido.</p>';
+    if (d.despertador) html += '<p class="suave">⏰ Despertador: de ' + esc(d.despertador) + ' el servidor no se duerme y Fer contesta al toque. El resumen te llega a las ' + esc(d.resumen_hora) + '.</p>';
+    caja.innerHTML = html;
+  }
+  function cargarDia() { return api('/ganadores/api/dia').then(pintarDia).catch(function (e) { if (e.message !== 'clave') pintarDia(null); }); }
+
   function cargando(texto) { return '<div class="cargando"><div class="spin"></div><span>' + esc(texto) + '</span></div>'; }
 
   async function estudiar() {
@@ -9224,7 +9560,7 @@ GAN_HTML = r"""<!doctype html>
   async function cargar() {
     try { pintarEstado(await api('/ganadores/api/estado')); } catch (e) { return; }
     try { var r = await api('/ganadores/api/resultado'); if (r && (r.top || r.aviso)) pintarResultado(r); } catch (e) {}
-    cargarLab();
+    cargarLab(); cargarDia();
   }
 
   document.addEventListener('click', async function (ev) {
@@ -9301,7 +9637,7 @@ GAN_HTML = r"""<!doctype html>
   $('#salir').addEventListener('click', salir);
   $('#bGuardar').addEventListener('click', async function () {
     var q = new URLSearchParams({ auto: $('#cfgAuto').checked ? '1' : '0', telegram: $('#cfgTg').checked ? '1' : '0',
-      vigilar: $('#cfgVig').checked ? '1' : '0', auto_pausar: $('#cfgPausa').checked ? '1' : '0', reporte: $('#cfgRep').checked ? '1' : '0',
+      vigilar: $('#cfgVig').checked ? '1' : '0', auto_pausar: $('#cfgPausa').checked ? '1' : '0', reporte: $('#cfgRep').checked ? '1' : '0', dia: $('#cfgDia').checked ? '1' : '0',
       costo_min: $('#cfgMin').value.replace(/\D/g, ''), costo_max: $('#cfgMax').value.replace(/\D/g, ''),
       entrega: $('#cfgEnt').value.replace(/\D/g, ''), fallido: $('#cfgFal').value.replace(/\D/g, ''), presupuesto: $('#cfgPre').value.replace(/\D/g, '') });
     try {
@@ -9328,6 +9664,7 @@ GAN_HTML = r"""<!doctype html>
     if (!CLAVE || estudiando || document.visibilityState !== 'visible') return;
     api('/ganadores/api/estado').then(pintarEstado).catch(function () {});
     if (++vueltas % 4 === 0) cargarLab();
+    if (vueltas % 8 === 0) cargarDia();
   }, 30000);
 
   if (CLAVE) { mostrarApp(); cargar(); } else { $('#login').classList.remove('hidden'); }
