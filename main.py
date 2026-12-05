@@ -136,7 +136,7 @@ WAHA_API_KEY  = os.environ.get("WAHA_API_KEY", "").strip()
 WAHA_SESSION  = re.sub(r"[^A-Za-z0-9_-]", "", os.environ.get("WAHA_SESSION", "")) or "default"
 WAHA_ACTIVO   = bool(WAHA_URL and WAHA_API_KEY)
 
-VERSION_APP = "v6.3 · 04/12/2026"          # cambiala en cada versión: así sabés si Render corre la nueva
+VERSION_APP = "v6.4 · 05/12/2026"          # cambiala en cada versión: así sabés si Render corre la nueva
 
 TABLA_CONVERS  = "Conversaciones"
 TABLA_PEDIDOS  = "Pedidos"
@@ -1350,6 +1350,9 @@ def formatear_pedido_tg(resumen, recuperado=""):
     elif recuperado == "auto": pie += "\n🔁 <b>Recuperado</b> por el seguimiento de Fer 💪"
     pie += "\n👉 <b>Cargalo en Zappy</b> para confirmarlo."
     botones = [[("💬 Escribirle", wa), ("🗺️ Ver en el mapa", _tg_mapa(d["direccion"], d["ciudad"]))]]
+    try: zappy = link_compra(_encontrar_producto(d["producto"])) if d.get("producto") else ""
+    except Exception: zappy = ""
+    botones.append([("🧾 Cargar en Zappy", zappy), ("📦 Tus pedidos", (GAN_SITIO + "/ganadores#pedidos") if N().principal else "")])
     if por_wa and N().principal and WAHA_ACTIVO: botones.append([("📋 Ver la charla en /whatsapp", GAN_SITIO + "/whatsapp")])
     return _tg_tarjeta("🛍️", "NUEVO PEDIDO", filas, pie, marca=N().nombre), botones
 
@@ -8027,7 +8030,7 @@ def _dia_anotar_pedido(d, total, sender, recuperado=""):
     try:
         k = _dia_k("pedidos")
         fila = {"producto": str(d.get("producto") or "")[:80], "total": int(total or 0), "ciudad": str(d.get("ciudad") or "")[:40],
-                "canal": _CANAL.get() or "", "ts": int(time.time()), "recuperado": recuperado}
+                "canal": _CANAL.get() or "", "ts": int(time.time()), "recuperado": recuperado, "id": str(sender)[:80]}
         cmds = [["RPUSH", k, json.dumps(fila, ensure_ascii=False)], ["EXPIRE", k, str(40 * 86400)]]
         if recuperado:
             kr = _dia_k("recuperados"); cmds += [["INCR", kr], ["EXPIRE", kr, str(40 * 86400)]]
@@ -8176,6 +8179,15 @@ def _dia_tarjeta_tg(r, titulo="Tu día"):
     if r.get("tasa"): filas.append("🎯 " + _h(r["tasa"]))
     if r.get("recuperados"):
         filas.append("🔁 <b>%d recuperado%s</b> con un mensaje tuyo o de Fer 💪" % (r["recuperados"], "" if r["recuperados"] == 1 else "s"))
+    ped = r.get("pedidos_estado") or {}
+    if ped.get("nuevo"):
+        filas.append("📦 <b>%d sin cargar en Zappy</b>%s" % (ped["nuevo"], (" · %d en camino" % ped["cargado"]) if ped.get("cargado") else ""))
+    elif ped.get("cargado"):
+        filas.append("🚚 %d en camino" % ped["cargado"])
+    per = r.get("perdidas") or {}
+    if per.get("motivos"):
+        filas += ["", "🧠 <b>Se fueron por:</b> " + _h(" · ".join("%s %d" % (m["corto"], m["cuantos"]) for m in per["motivos"][:3]))]
+        if per.get("consejo"): filas.append("💡 " + _h(_tg_corto(per["consejo"], 220)))
     rec = (r.get("recuperar") or [])[:4]
     pie, botones = "", []
     if rec:
@@ -8220,6 +8232,14 @@ def _dia_tick(ahora=None):
         return None
     if _upstash(["SET", marca, "1", "NX", "EX", str(3 * 86400)]) != "OK": return None
     r["recuperar"] = _dia_recuperar()
+    try:
+        lista = pedidos_lista()
+        if lista is not None: r["pedidos_estado"] = pedidos_resumen(lista)["cuenta"]
+    except Exception as e:
+        print(">>> TU DÍA pedidos:", e)
+    if r["personas"] - r["pedidos"] >= 3:                    # hubo charlas sin venta: la IA mira por qué
+        try: r["perdidas"] = analizar_perdidas(dias=1)
+        except Exception as e: print(">>> TU DÍA pérdidas:", e)
     aviso, botones = _dia_tarjeta_tg(r, titulo)
     avisar_telegram(aviso, botones=botones, html_listo=True)
     return r
@@ -8234,14 +8254,198 @@ def _dia_motor():
 if os.environ.get("DIA_MOTOR", "1").strip() != "0":
     threading.Thread(target=_dia_motor, name="tu-dia", daemon=True).start()
 
+# ============================================================
+# TUS PEDIDOS: cómo terminó cada uno. Con 10 cerrados, el cazador calcula tu ganancia con TU entrega real.
+# ============================================================
+_PED_ESTADOS = {"nuevo": "Nuevo", "cargado": "Enviado", "entregado": "Entregado", "cancelado": "Cancelado"}
+_PED_CACHE = {}                 # negocio -> (cuándo, lista)
+PED_CACHE_SEG = 600             # Airtable gratis da 1000 consultas por mes: la lista se relee cada 10 min (o al tocar ↻)
+
+def _ped_estado_corto(est):
+    e = _norm(est.get("name") if isinstance(est, dict) else (est or ""))
+    if re.search(r"entreg|pagad|cobrad", e): return "entregado"
+    if re.search(r"cancel|rechaz|devuel|no recib", e): return "cancelado"
+    if re.search(r"envia|cargad|camino|despach", e): return "cargado"
+    return "nuevo"
+
+def _ped_ts(iso):
+    try: return datetime.fromisoformat(str(iso).replace("Z", "+00:00")).timestamp()
+    except Exception: return 0.0
+
+def pedidos_lista(dias=45, forzar=False):
+    """Tus pedidos de los últimos `dias` días, del más nuevo al más viejo (None si Airtable no responde)."""
+    n = N()
+    c = _PED_CACHE.get(n.id)
+    if c and not forzar and time.time() - c[0] < PED_CACHE_SEG: return c[1]
+    r = _pedidos_todos()
+    if r.status_code != 200: return c[1] if c else None
+    lista = []
+    for reg in r.json().get("records", []):
+        f = reg.get("fields") or {}
+        ts = _ped_ts(reg.get("createdTime"))
+        if ts and time.time() - ts > dias * 86400: continue
+        prod = str(f.get("Producto") or "")
+        try: zappy = link_compra(_encontrar_producto(prod)) if prod else ""
+        except Exception: zappy = ""
+        contacto = str(f.get("Contacto") or "")
+        lista.append({"id": reg.get("id"), "producto": prod, "nombre": str(f.get("Nombre") or ""), "ciudad": str(f.get("Ciudad") or ""),
+                      "total": str(f.get("Total") or ""), "plata": int(_solo_numero(f.get("Total"))), "fecha": str(f.get("Fecha") or ""),
+                      "ts": ts, "estado": _ped_estado_corto(f.get("Estado")),
+                      "wa": _tg_wa(f.get("Telefono"), contacto if contacto.isdigit() else ""),
+                      "mapa": _tg_mapa(f.get("Direccion"), f.get("Ciudad")), "zappy": zappy})
+    lista.sort(key=lambda x: -(x["ts"] or 0))
+    _PED_CACHE[n.id] = (time.time(), lista)
+    return lista
+
+def pedidos_resumen(lista):
+    cuenta = {k: 0 for k in _PED_ESTADOS}
+    plata = {"entregado": 0, "cargado": 0, "nuevo": 0}
+    for p in lista:
+        cuenta[p["estado"]] = cuenta.get(p["estado"], 0) + 1
+        if p["estado"] in plata: plata[p["estado"]] += p.get("plata") or 0
+    cerrados = cuenta["entregado"] + cuenta["cancelado"]
+    return {"cuenta": cuenta, "plata": plata, "cerrados": cerrados,
+            "tasa": int(round(100.0 * cuenta["entregado"] / cerrados)) if cerrados else None}
+
+def pedido_cambiar(rid, estado):
+    """Marca cómo va un pedido (en Airtable) y le avisa al cazador para que recalcule tu entrega real."""
+    if estado not in _PED_ESTADOS or not re.fullmatch(r"rec[A-Za-z0-9]{14}", str(rid or "")):
+        return {"ok": False, "error": "Pedido o estado inválido."}
+    r = requests.patch(_at_url(TABLA_PEDIDOS, rid), headers=_at_hdr(True), timeout=10,
+                       json={"fields": {"Estado": _PED_ESTADOS[estado]}, "typecast": True})
+    if r.status_code != 200:
+        _at_revisar_falla(r, "estado del pedido")
+        return {"ok": False, "error": "Airtable no lo guardó (código %s). Probá de nuevo en un rato." % r.status_code}
+    c = _PED_CACHE.get(N().id)
+    for x in (c[1] if c else []):
+        if x["id"] == rid: x["estado"] = estado
+    _GAN.pop("entrega", None); _upstash(["DEL", "gan:entrega"]); _LAB["sucio"] = True
+    return {"ok": True, "id": rid, "estado": estado}
+
+@app.get("/ganadores/api/pedidos")
+def gan_api_pedidos(forzar: str = "", x_clave: str = Header(default="")):
+    if not _gan_ok(x_clave): return _no_auth()
+    lista = pedidos_lista(forzar=forzar == "1")
+    if lista is None: return {"error": "No pude leer tus pedidos de Airtable ahora. Probá de nuevo en un rato."}
+    tasa, fuente, real = _gan_entrega()
+    return {"pedidos": lista[:40], "total": len(lista), "resumen": pedidos_resumen(lista),
+            "entrega": {"pct": int(round(tasa * 100)), "fuente": fuente, "real": real}}
+
+@app.post("/ganadores/api/pedido")
+def gan_api_pedido(id: str = "", estado: str = "", x_clave: str = Header(default="")):
+    if not _gan_ok(x_clave): return _no_auth()
+    try: return pedido_cambiar(id, estado)
+    except Exception as e:
+        print(">>> PEDIDO estado:", e)
+        return {"ok": False, "error": "No pude guardarlo ahora."}
+
+
+# ============================================================
+# POR QUÉ NO COMPRARON: la IA lee las charlas sin venta y te dice qué las frenó (y qué hacer mañana).
+# ============================================================
+_PERDIDA_MOTIVOS = {
+    "precio": ("💸", "precio", "el precio"), "envio": ("🚚", "envío", "el envío (costo o demora)"),
+    "desconfianza": ("🤔", "desconfianza", "desconfianza"), "se_enfrio": ("🧊", "se enfrió", "se enfrió (dejó de responder)"),
+    "otro_producto": ("🔎", "otro modelo", "buscaba otro modelo, color o producto"), "solo_miraba": ("👀", "solo miraba", "solo miraba"),
+    "fer_fallo": ("🤖", "Fer falló", "Fer respondió mal o no entendió"), "stock": ("📦", "sin stock", "no había stock"),
+    "otro": ("❔", "otro", "otro motivo")}
+
+def _perdidas_charlas(dias):
+    """Las charlas (transcripción corta, sin datos sensibles) de quienes escribieron en los últimos `dias` días y no compraron."""
+    n = N()
+    hoy = datetime.now(AR)
+    fechas = [(hoy - timedelta(days=k)).strftime("%Y%m%d") for k in range(max(1, int(dias)))]
+    cmds = [["SMEMBERS", _dia_k("gente", f)] for f in fechas] + [["LRANGE", _dia_k("pedidos", f), "0", "-1"] for f in fechas]
+    res = _upstash_varios(cmds) or []
+    ids, compraron = set(), set()
+    for x in res[:len(fechas)]: ids |= {str(i) for i in (x or [])}
+    for x in res[len(fechas):]:
+        for fila in x or []:
+            try: compraron.add(str(json.loads(fila).get("id") or ""))
+            except Exception: pass
+    if WAHA_ACTIVO and n.principal:           # también las de WhatsApp de antes de que existiera «Tu día»
+        desde = time.time() - max(1, int(dias)) * 86400
+        ids |= {str(i) for i in (_upstash(["ZREVRANGEBYSCORE", "waha:charlas", "+inf", str(int(desde)), "LIMIT", "0", "60"]) or [])}
+    ids = sorted(i for i in ids - compraron if i)[:60]
+    if not ids: return []
+    cmds = []
+    for i in ids: cmds += [["LRANGE", n.clave_historial(i), "-14", "-1"], ["GET", _clave_pedidos(i)]]
+    res = _upstash_varios(cmds) or []
+    charlas = []
+    for k, i in enumerate(ids):
+        if len(res) < 2 * k + 2: break
+        try:
+            if any(time.time() - float(p.get("ts") or 0) < dias * 86400 + PEDIDO_VENTANA for p in json.loads(res[2 * k + 1] or "[]")):
+                continue
+        except Exception:
+            pass
+        lineas = [str(x) for x in (res[2 * k] or [])]
+        if sum(1 for x in lineas if x.startswith("[user] ")) < 2: continue
+        texto = "\n".join(_tapar_sensibles(x.replace("[user] ", "Cliente: ", 1).replace("[bot] ", "Fer: ", 1)
+                                            .replace("[dueno] ", "Dueño: ", 1))[:300] for x in lineas)
+        charlas.append(texto[:2500])
+        if len(charlas) >= 25: break
+    return charlas
+
+def analizar_perdidas(dias=3, forzar=False):
+    """Motivos (con cuántas charlas y una frase de ejemplo), un consejo para mañana y lo que Fer hizo mal. Se guarda 6 h."""
+    n = N()
+    clave = "gan:perdidas:%s:%d" % (n.id, int(dias))
+    g = _gan_leer(clave)
+    if isinstance(g, dict) and time.time() - float(g.get("ts") or 0) < (600 if forzar else 6 * 3600): return g
+    charlas = _perdidas_charlas(dias)
+    base = {"ts": time.time(), "dias": int(dias), "charlas": len(charlas), "motivos": [], "consejo": "", "fer": ""}
+    if len(charlas) < 2:
+        base["nota"] = "Todavía hay pocas charlas sin venta para sacar conclusiones (hacen falta 2 o más)."
+        _gan_escribir(clave, base, ttl=3600)
+        return base
+    pedido = ("Estas son charlas REALES de los últimos %d días de una tienda de Paraguay que vende por WhatsApp con pago "
+              "contra entrega. En TODAS el cliente NO compró. Para cada charla elegí UN motivo principal entre: precio, envio "
+              "(costo o demora del envío), desconfianza, se_enfrio (dejó de responder sin un motivo claro), otro_producto "
+              "(quería otro modelo, color o producto), solo_miraba, fer_fallo (el vendedor «Fer» contestó mal, no entendió o "
+              "no respondió lo que preguntaban), stock, otro. Copiá una frase corta y textual del cliente que lo muestre.\n"
+              "Respondé SOLO este JSON: {\"charlas\": [{\"n\": 1, \"motivo\": \"precio\", \"frase\": \"...\"}], "
+              "\"consejo\": \"UNA acción concreta para mañana, máximo 2 frases, en español paraguayo con voseo\", "
+              "\"fer\": \"si Fer se equivocó, qué hizo mal y cómo corregirlo en 1 frase (o vacío)\"}\n\n" % int(dias) +
+              "\n\n".join("Charla %d:\n%s" % (k + 1, c) for k, c in enumerate(charlas)))
+    ia = _gan_ia_json(pedido, temperatura=0.2) or {}
+    cuenta, frases = {}, {}
+    for x in (ia.get("charlas") or []) if isinstance(ia, dict) else []:
+        if not isinstance(x, dict): continue
+        m = str(x.get("motivo") or "otro").strip().lower()
+        m = m if m in _PERDIDA_MOTIVOS else "otro"
+        cuenta[m] = cuenta.get(m, 0) + 1
+        fr = _tapar_sensibles(str(x.get("frase") or "")).strip()[:90]
+        if fr and m not in frases: frases[m] = fr
+    if not cuenta:
+        base["nota"] = "La IA no pudo leer las charlas ahora. Probá de nuevo en un rato."
+        return base
+    base["motivos"] = [{"motivo": m, "emoji": _PERDIDA_MOTIVOS[m][0], "corto": _PERDIDA_MOTIVOS[m][1], "txt": _PERDIDA_MOTIVOS[m][2],
+                        "cuantos": c, "frase": frases.get(m, "")}
+                       for m, c in sorted(cuenta.items(), key=lambda x: -x[1])]
+    base["consejo"] = str(ia.get("consejo") or "").strip()[:300]
+    base["fer"] = str(ia.get("fer") or "").strip()[:240]
+    _gan_escribir(clave, base, ttl=24 * 3600)
+    return base
+
+@app.post("/ganadores/api/perdidas")
+def gan_api_perdidas(dias: str = "3", x_clave: str = Header(default="")):
+    if not _gan_ok(x_clave): return _no_auth()
+    try: return analizar_perdidas(dias=max(1, min(7, int(_solo_numero(dias) or 3))), forzar=True)
+    except Exception as e:
+        print(">>> PÉRDIDAS:", e)
+        return {"error": "No pude analizar las charlas ahora."}
+
 @app.get("/ganadores/api/dia")
 def gan_api_dia(x_clave: str = Header(default="")):
     if not _gan_ok(x_clave): return _no_auth()
     try:
         ayer = (datetime.now(AR) - timedelta(days=1)).strftime("%Y%m%d")
         h = _despertador_horas()
+        per = _gan_leer("gan:perdidas:%s:3" % N().id)
         return {"hoy": resumen_dia(), "ayer": resumen_dia(ayer, recuperar=False), "resumen_hora": "%02d:%02d" % DIA_RESUMEN_HORA,
-                "despertador": ("%d a %d h" % h) if (h and os.environ.get("RENDER")) else ""}
+                "despertador": ("%d a %d h" % h) if (h and os.environ.get("RENDER")) else "",
+                "perdidas": per if isinstance(per, dict) else None}
     except Exception as e:
         print(">>> TU DÍA api:", e)
         return {"error": "No pude armar tu día ahora."}
@@ -9015,6 +9219,25 @@ GAN_HTML = r"""<!doctype html>
   .lead { display:flex; align-items:center; gap:10px; padding:10px 0; border-bottom:1px solid #1b2640; }
   .lead:last-child { border-bottom:0; }
   .lead .quien { font-weight:600; } .lead .dijo { color:var(--suave); font-size:13px; margin-top:2px; }
+  .chips-ped { display:flex; flex-wrap:wrap; gap:6px; margin:6px 0 8px; }
+  .chips-ped span { background:var(--campo); border:1px solid var(--borde); border-radius:999px; padding:5px 10px; font-size:13px; white-space:nowrap; line-height:1.3; }
+  .chips-ped span.ojo { border-color:#b45309; color:#fcd34d; }
+  .ped { display:flex; gap:10px; padding:11px 0; border-bottom:1px solid #1b2640; }
+  .ped:last-child { border-bottom:0; }
+  .ped .quien { font-weight:600; } .ped .dijo { color:var(--suave); font-size:13px; margin:2px 0 7px; }
+  .ped .acciones { display:flex; flex-wrap:wrap; gap:6px; }
+  .ped .acciones button.chico { margin:0; }
+  .estado { font-size:12px; white-space:nowrap; align-self:flex-start; padding:3px 8px; border-radius:999px; background:var(--campo); }
+  .e-nuevo { color:#fcd34d; border:1px solid #b45309; } .e-cargado { color:#93c5fd; border:1px solid #1d4ed8; }
+  .e-entregado { color:#86efac; border:1px solid #15803d; } .e-cancelado { color:#fca5a5; border:1px solid #b91c1c; }
+  button.link { background:none; border:0; color:var(--suave); text-decoration:underline; padding:4px; }
+  .motivo { margin:8px 0; } .m-cab { display:flex; justify-content:space-between; gap:8px; font-size:14px; }
+  .mbar { height:7px; background:var(--campo); border-radius:99px; margin-top:4px; overflow:hidden; }
+  .mbar i { display:block; height:100%; background:linear-gradient(90deg,#f59e0b,#ef4444); border-radius:99px; }
+  .motivo .dijo { color:var(--suave); font-size:13px; margin-top:3px; }
+  .consejo { background:#1c2a1f; border:1px solid #166534; border-radius:12px; padding:9px 11px; margin:10px 0 6px; }
+  .cab-card { display:flex; align-items:center; justify-content:space-between; gap:8px; }
+  .cab-card h2 { margin:0; }
 </style>
 </head>
 <body>
@@ -9041,6 +9264,11 @@ GAN_HTML = r"""<!doctype html>
     <div id="cDia" class="card">
       <h2>📊 Tu día</h2>
       <div id="dia"><div class="cargando"><div class="spin"></div>Juntando los números de hoy…</div></div>
+    </div>
+
+    <div id="cPedidos" class="card">
+      <div class="cab-card"><h2>📦 Tus pedidos</h2><button id="bPedRe" class="chico" title="Volver a leer de Airtable">↻</button></div>
+      <div id="pedidos"><div class="cargando"><div class="spin"></div>Leyendo tus pedidos…</div></div>
     </div>
 
     <div class="card">
@@ -9519,9 +9747,96 @@ GAN_HTML = r"""<!doctype html>
                     : '<a class="boton chico" href="/whatsapp">Ver charla</a>') + '</div>';
     });
     if (rec.length) html += '<p class="suave">Se abre tu WhatsApp con el mensaje listo: solo tocás enviar. Cuando te responda, Fer sigue la charla y le toma el pedido.</p>';
+    html += '<h3>🧠 Por qué no compraron</h3><div id="perdidas"></div>';
     if (d.despertador) html += '<p class="suave">⏰ Despertador: de ' + esc(d.despertador) + ' el servidor no se duerme y Fer contesta al toque. El resumen te llega a las ' + esc(d.resumen_hora) + '.</p>';
     caja.innerHTML = html;
+    pintarPerdidas(d.perdidas);
   }
+  function hacePara(ts) {
+    var s = Date.now() / 1000 - (+ts || 0);
+    if (s < 3600) return 'hace ' + Math.max(1, Math.round(s / 60)) + ' min';
+    if (s < 86400) return 'hace ' + Math.round(s / 3600) + ' h';
+    var dd = Math.round(s / 86400); return dd === 1 ? 'ayer' : 'hace ' + dd + ' días';
+  }
+  function pintarPerdidas(p) {
+    var caja = $('#perdidas'); if (!caja) return;
+    var boton = function (t) { return '<button id="bPerdidas" class="chico">🧠 ' + t + '</button>'; };
+    if (!p || p.error) {
+      caja.innerHTML = '<p class="suave">' + esc((p && p.error) || 'La IA lee las charlas de los últimos 3 días donde no compraron y te dice qué las frenó y qué hacer mañana.') + '</p>' + boton('Analizar las charlas');
+      return;
+    }
+    if (!p.motivos || !p.motivos.length) { caja.innerHTML = '<p class="suave">' + esc(p.nota || 'Todavía no hay datos.') + '</p>' + boton('Analizar de nuevo'); return; }
+    var max = p.motivos[0].cuantos || 1;
+    var html = p.motivos.map(function (m) {
+      return '<div class="motivo"><div class="m-cab"><span>' + m.emoji + ' ' + esc(m.txt) + '</span><b>' + m.cuantos + '</b></div>' +
+             '<div class="mbar"><i style="width:' + Math.round(100 * m.cuantos / max) + '%"></i></div>' +
+             (m.frase ? '<div class="dijo">«' + esc(m.frase) + '»</div>' : '') + '</div>';
+    }).join('');
+    if (p.consejo) html += '<p class="consejo">💡 ' + esc(p.consejo) + '</p>';
+    if (p.fer) html += '<p class="suave">🤖 Fer: ' + esc(p.fer) + '</p>';
+    html += '<p class="suave">' + p.charlas + ' charlas sin venta de los últimos ' + p.dias + ' días · ' + hacePara(p.ts) + '.</p>' + boton('Analizar de nuevo');
+    caja.innerHTML = html;
+  }
+  document.addEventListener('click', function (ev) {
+    var b = ev.target.closest && ev.target.closest('#bPerdidas'); if (!b) return;
+    b.disabled = true; b.textContent = '🧠 Leyendo las charlas… (medio minuto)';
+    api('/ganadores/api/perdidas?dias=3', 'POST').then(pintarPerdidas)
+      .catch(function (e) { if (e.message !== 'clave') pintarPerdidas({ error: 'No pude analizar ahora. Probá de nuevo en un rato.' }); });
+  });
+
+  var EST_TXT = { nuevo: '🆕 Sin cargar', cargado: '🚚 En camino', entregado: '✅ Entregado', cancelado: '❌ No lo recibió' };
+  var PED_VER = 8, PED_SALTO = false;
+  function accionesPed(p) {
+    var a = [];
+    if (p.estado === 'nuevo') {
+      if (p.zappy) a.push('<a class="boton chico wa" href="' + esc(p.zappy) + '" target="_blank" rel="noopener">🧾 Cargar en Zappy</a>');
+      a.push('<button class="chico" data-est="cargado">Ya lo cargué</button>');
+    } else if (p.estado === 'cargado') {
+      a.push('<button class="chico" data-est="entregado">✅ Se entregó</button>');
+      a.push('<button class="chico" data-est="cancelado">❌ No lo recibió</button>');
+    } else {
+      a.push('<button class="chico link" data-est="cargado">↩ deshacer</button>');
+    }
+    if (p.wa) a.push('<a class="boton chico" href="' + esc(p.wa) + '" target="_blank" rel="noopener" title="Escribirle">💬</a>');
+    if (p.mapa) a.push('<a class="boton chico" href="' + esc(p.mapa) + '" target="_blank" rel="noopener" title="Ver en el mapa">🗺️</a>');
+    return a.join('');
+  }
+  function pintarPedidos(d) {
+    var caja = $('#pedidos');
+    if (!d || d.error) { caja.innerHTML = '<p class="suave">' + esc((d && d.error) || 'No pude leer tus pedidos ahora.') + '</p>'; return; }
+    var c = d.resumen.cuenta, e = d.entrega || {};
+    var html = '<div class="chips-ped">' +
+      '<span class="' + (c.nuevo ? 'ojo' : '') + '">🆕 ' + c.nuevo + ' sin cargar</span><span>🚚 ' + c.cargado + ' en camino</span>' +
+      '<span>✅ ' + c.entregado + ' entregado' + (c.entregado === 1 ? '' : 's') + '</span><span>❌ ' + c.cancelado + ' no recibido' + (c.cancelado === 1 ? '' : 's') + '</span></div>';
+    if (d.resumen.plata && d.resumen.plata.entregado) html += '<p class="suave">💰 Cobrado (entregados): Gs. ' + gs(d.resumen.plata.entregado) + (d.resumen.plata.cargado ? ' · en camino: Gs. ' + gs(d.resumen.plata.cargado) : '') + '</p>';
+    html += '<p class="suave">' + (d.resumen.cerrados ? 'Se entregaron ' + c.entregado + ' de ' + d.resumen.cerrados + ' cerrados (' + d.resumen.tasa + '%). ' : '') +
+      (e.real ? '🎯 El cazador ya calcula tu ganancia con TU entrega real: ' + e.pct + '%.'
+              : '🎯 Marcá cómo terminó cada pedido: con 10 cerrados, el cazador calcula tu ganancia con TU entrega real (hoy supone ' + e.pct + '%).') + '</p>';
+    if (!d.pedidos.length) html += '<p class="suave">No hay pedidos en los últimos 45 días.</p>';
+    d.pedidos.slice(0, PED_VER).forEach(function (p) {
+      html += '<div class="ped" data-id="' + esc(p.id) + '"><div class="grow"><div class="quien">' + esc(p.producto || 'Pedido') + '</div>' +
+        '<div class="dijo">' + esc([p.nombre, p.ciudad, p.total].filter(Boolean).join(' · ')) + ' · ' + hacePara(p.ts) + '</div>' +
+        '<div class="acciones">' + accionesPed(p) + '</div></div><span class="estado e-' + p.estado + '">' + EST_TXT[p.estado] + '</span></div>';
+    });
+    if (d.pedidos.length > PED_VER) html += '<button id="bPedMas" class="chico">Ver ' + (d.pedidos.length - PED_VER) + ' más</button>';
+    caja.innerHTML = html;
+    if (!PED_SALTO && location.hash === '#pedidos') { PED_SALTO = true; $('#cPedidos').scrollIntoView({ behavior: 'smooth' }); }
+  }
+  function cargarPedidos(forzar) {
+    return api('/ganadores/api/pedidos' + (forzar ? '?forzar=1' : ''), 'GET').then(pintarPedidos)
+      .catch(function (e) { if (e.message !== 'clave') pintarPedidos(null); });
+  }
+  $('#pedidos').addEventListener('click', function (ev) {
+    var mas = ev.target.closest('#bPedMas');
+    if (mas) { PED_VER = 40; cargarPedidos(); return; }
+    var b = ev.target.closest('button[data-est]'); if (!b) return;
+    var fila = b.closest('.ped'); b.disabled = true;
+    api('/ganadores/api/pedido?' + new URLSearchParams({ id: fila.getAttribute('data-id'), estado: b.getAttribute('data-est') }), 'POST')
+      .then(function (r) { if (!r.ok) { alertaPed(r.error); b.disabled = false; return; } cargarPedidos(); })
+      .catch(function (e) { if (e.message !== 'clave') { alertaPed('No pude guardarlo. Probá de nuevo.'); b.disabled = false; } });
+  });
+  function alertaPed(t) { var a = $('#alerta'); a.textContent = '⚠️ ' + t; a.classList.remove('hidden'); setTimeout(function () { a.classList.add('hidden'); }, 6000); }
+  $('#bPedRe').addEventListener('click', function () { $('#pedidos').innerHTML = '<div class="cargando"><div class="spin"></div>Leyendo de Airtable…</div>'; cargarPedidos(true); });
   function cargarDia() { return api('/ganadores/api/dia').then(pintarDia).catch(function (e) { if (e.message !== 'clave') pintarDia(null); }); }
 
   function cargando(texto) { return '<div class="cargando"><div class="spin"></div><span>' + esc(texto) + '</span></div>'; }
@@ -9560,7 +9875,7 @@ GAN_HTML = r"""<!doctype html>
   async function cargar() {
     try { pintarEstado(await api('/ganadores/api/estado')); } catch (e) { return; }
     try { var r = await api('/ganadores/api/resultado'); if (r && (r.top || r.aviso)) pintarResultado(r); } catch (e) {}
-    cargarLab(); cargarDia();
+    cargarLab(); cargarDia(); cargarPedidos();
   }
 
   document.addEventListener('click', async function (ev) {
