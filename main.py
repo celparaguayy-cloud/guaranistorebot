@@ -136,7 +136,7 @@ WAHA_API_KEY  = os.environ.get("WAHA_API_KEY", "").strip()
 WAHA_SESSION  = re.sub(r"[^A-Za-z0-9_-]", "", os.environ.get("WAHA_SESSION", "")) or "default"
 WAHA_ACTIVO   = bool(WAHA_URL and WAHA_API_KEY)
 
-VERSION_APP = "v6.5 · 05/12/2026"          # cambiala en cada versión: así sabés si Render corre la nueva
+VERSION_APP = "v6.6 · 05/12/2026"          # cambiala en cada versión: así sabés si Render corre la nueva
 
 TABLA_CONVERS  = "Conversaciones"
 TABLA_PEDIDOS  = "Pedidos"
@@ -602,6 +602,7 @@ def revisar_producto(respuesta, historial, prompt=None):
     m = re.search(r"\[CONSULTAR_PRODUCTO:\s*(.*?)\]", respuesta, re.IGNORECASE | re.DOTALL)
     if not m: return respuesta
     dato = consultar_producto(m.group(1).strip())
+    _DATOS_VISTOS.set(tuple(_DATOS_VISTOS.get() or ()) + (str(dato),))
     refuerzo = ("El sistema consultó el catálogo: %s\nCon ESE dato real (incluido si hay stock), "
                 "respondele al cliente de forma natural. Si está AGOTADO, no lo vendas. "
                 "No muestres la etiqueta ni digas 'el sistema'." % dato)
@@ -1335,7 +1336,7 @@ def total_con_envio(precio, ciudad):
         base += envio_interior_actual()
     return base
 
-def formatear_pedido_tg(resumen, recuperado=""):
+def formatear_pedido_tg(resumen, recuperado="", falta=None):
     """(aviso, botones) del pedido nuevo para Telegram: lo importante arriba y botones para escribirle y ver la dirección."""
     d = _parsear(resumen)
     total = total_con_envio(d["precio"], d["ciudad"])
@@ -1353,6 +1354,7 @@ def formatear_pedido_tg(resumen, recuperado=""):
     if wa: pie += " · <a href=\"%s\">%s</a>" % (wa, _h(wa.replace("https://", "")))
     if recuperado == "manual": pie += "\n🔁 <b>Recuperado</b>: le escribiste desde «Tu día» 💪"
     elif recuperado == "auto": pie += "\n🔁 <b>Recuperado</b> por el seguimiento de Fer 💪"
+    if falta: pie += "\n⚠️ <b>Falta:</b> %s (se lo pidió 2 veces): escribile antes de cargarlo." % _h(", ".join(f.replace("tu ", "") for f in falta))
     pie += "\n👉 <b>Cargalo en Zappy</b> para confirmarlo."
     botones = [[("💬 Escribirle", wa), ("🗺️ Ver en el mapa", _tg_mapa(d["direccion"], d["ciudad"]))]]
     try: zappy = link_compra(_encontrar_producto(d["producto"])) if d.get("producto") else ""
@@ -1443,6 +1445,47 @@ def _sin_totales(texto):
     return "\n".join(l for l in texto.splitlines()
                      if not (re.search(r"(?i)\btotal\b", l) and re.search(r"\d", l))).strip()
 
+# ---------- datos completos: el pedido por chat no se anota hasta tener lo necesario para despacharlo ----------
+# Así no te llega un pedido sin teléfono o sin dirección y no tenés que perseguir al cliente. Si dos veces no lo pasa,
+# se anota igual y en el aviso te dice qué falta.
+_FALTA_PISTAS = {"tu nombre y apellido": r"\bnombre", "tu ciudad": r"\bciudad",
+                 "tu dirección (barrio y una referencia)": r"direccion|barrio|referencia|ubicacion",
+                 "tu número de celular": r"celular|telefono|numero|whatsapp"}
+
+def _dato_vacio(v):
+    t = " ".join(_norm(v).split())
+    return (not t or re.fullmatch(r"\s*<[^>]*>\s*", str(v)) is not None or "si lo sab" in t or t in ("-", "?", ".", "no", "no se", "nose", "ninguno", "ninguna", "pendiente", "a confirmar",
+                                            "sin dato", "sin datos", "no dio", "no lo dio", "no la dio", "falta", "vacio"))
+
+def _pedido_faltan(d):
+    falta = []
+    nombre = "" if _dato_vacio(d.get("nombre")) else str(d.get("nombre"))
+    if len(re.sub(r"[^A-Za-zÁÉÍÓÚÑÜáéíóúñü]", "", nombre)) < 3: falta.append("tu nombre y apellido")
+    if _dato_vacio(d.get("ciudad")): falta.append("tu ciudad")
+    dire = "" if _dato_vacio(d.get("direccion")) else str(d.get("direccion")).strip()
+    if len(dire) < 6 and not _RE_MAPA.search(dire): falta.append("tu dirección (barrio y una referencia)")
+    if len(re.sub(r"\D", "", "" if _dato_vacio(d.get("tel")) else str(d.get("tel")))) < 7: falta.append("tu número de celular")
+    return falta
+
+def _pedido_falta_k(sender):
+    return "pedfalta:%s:%s" % (N().id, str(sender)[:80])
+
+def _pedido_pedir_otra_vez(sender):
+    """True las 2 primeras veces (Fer pide lo que falta); la 3.ª se anota igual."""
+    k = _pedido_falta_k(sender)
+    res = _upstash_varios([["INCR", k], ["EXPIRE", k, "86400"]]) or [None]
+    try: return int(res[0] or 0) <= 2
+    except Exception: return True
+
+def _pedido_texto_falta(texto, falta):
+    pedir = [f for f in falta if not re.search(_FALTA_PISTAS[f], _norm(texto))]
+    if not pedir: return texto                                          # Fer ya lo está preguntando
+    frase = pedir[0] if len(pedir) == 1 else ", ".join(pedir[:-1]) + " y " + pedir[-1]
+    pido = "Para dejar tu pedido listo me falta %s 🙏" % frase
+    if re.search(r"\b(anot\w*|confirmad\w*|reservad\w*|listo|quedo|ya esta)\b", _norm(texto)):
+        return pido                                                     # no le digas «listo» si todavía falta un dato
+    return (texto + "\n\n" + pido).strip()
+
 def revisar_pedido(sender, respuesta):
     if "[PEDIDO]" not in respuesta: return respuesta
     d = _parsear(respuesta)
@@ -1451,8 +1494,13 @@ def revisar_pedido(sender, respuesta):
     recientes = _pedidos_recientes(sender)
     previo = next((p for p in reversed(recientes) if _mismo_producto(p.get("campos", {}).get("Producto", ""), d["producto"])), None)
     if not previo:
+        falta = _pedido_faltan(d)
+        if falta and _pedido_pedir_otra_vez(sender):
+            print(">>> PEDIDO de", sender, "sin", falta, "→ Fer los pide antes de anotarlo")
+            return _pedido_texto_falta(texto, falta)
+        _upstash(["DEL", _pedido_falta_k(sender)])
         recuperado = _dia_recuperado(sender)
-        aviso, botones = formatear_pedido_tg(respuesta, recuperado)
+        aviso, botones = formatear_pedido_tg(respuesta, recuperado, falta=falta)
         avisar_telegram(aviso, botones=botones, html_listo=True)
         _dia_anotar_pedido(d, total_con_envio(d["precio"], d["ciudad"]), sender, recuperado)
         _ab_pidio(sender)
@@ -1520,6 +1568,153 @@ def _sin_etiquetas(resp):
     if limpio != t: print(">>> ETIQUETA que quedaba suelta, sacada antes de mandar:", _RE_TAG_SUELTO.findall(t)[:3])
     limpio = re.sub(r"[ \t]+\n", "\n", limpio)
     return re.sub(r"\n{3,}", "\n\n", limpio).strip()
+
+# ============================================================
+# GUARDIÁN: antes de mandar, se revisa que Fer no prometa lo que la tienda no cumple ni invente precios.
+# Casos reales: 24/11 «la encomienda a Fram suele estar entre Gs. 25.000 y 30.000 aprox.»; 26/11 «te enviamos por TSI o
+# Tiensa», «te pasamos el comprobante de guía» y le pidió la cédula; 01/12 —con la regla ya en el prompt— «suelen tardar
+# entre 24 y 48 horas hábiles». Si rompe una regla, Gemini la reescribe UNA vez con la corrección exacta; si igual queda
+# algo, se saca solo esa frase. Lo que tu política de envío dice (en /whatsapp) Fer sí lo puede decir.
+# ============================================================
+_GUARD_VERBOS = r"(tarda\w*|demora\w*|llega\w*|llegar\w*|entreg\w*|sale|salen|saldria|despach\w*|recib\w*)"
+_GUARD_REGLAS = [
+    ("plazo", [re.compile(r"\b" + _GUARD_VERBOS + r"\b[^.!?\n]{0,40}?\b(\d+\s*(a|y|o|-)\s*\d+\s*(h|hs|horas|dias)\b|\d+\s*(h|hs|horas|dias)\b"
+                          r"(\s*habiles)?|hoy mismo|pasado manana|manana|esta semana|en el (mismo )?dia|el (lunes|martes|miercoles|"
+                          r"jueves|viernes|sabado|domingo))"),
+               re.compile(r"\b(te|les) (confirmo|confirmamos|paso|digo) (los |el )?(tiempos?|plazos?|dias) de (entrega|envio|llegada)")],
+     "prometió un plazo de entrega",
+     "No prometas plazos, horas ni días de llegada: decí que le llega a su casa y paga al recibir."),
+    ("guia", [re.compile(r"\b(numero de guia|nro\.? de guia|codigo de (seguimiento|rastreo)|guia de (la )?encomienda|comprobante de (la )?guia|"
+                         r"hacer(le)? (el )?seguimiento|rastrea\w*)\b")],
+     "prometió número de guía o seguimiento", "No prometas número de guía ni seguimiento del envío."),
+    ("agencia", [re.compile(r"\b(tsi|tiensa|aex|retir\w* (en|de|por) (la |una |alguna |su )?agencia|agencia de (encomiendas?|transporte)|"
+                            r"transportadora)\b")],
+     "prometió una transportadora o retiro en agencia",
+     "No prometas transportadoras ni retiro en agencia: el envío es a su casa y paga al recibir."),
+    ("despues", [re.compile(r"\b(te|les) (escribo|escribimos|aviso|avisamos|paso|pasamos|mando|mandamos)\b[^.!?\n]{0,50}?\b(despach\w*|guia|"
+                            r"cuando (sale|salga|lo envie\w*|lo mande\w*)|apenas (sale|salga|lo envie\w*|lo mande\w*|tengamos)|"
+                            r"ni bien (sale|salga|tengamos))")],
+     "prometió escribirle después", "No prometas escribirle después."),
+    ("rango", [re.compile(r"\bentre (gs\.? ?)?(\d{1,3}(\.\d{3})+|\d+ mil)( gs\.?)? (y|a) (gs\.? ?)?(\d{1,3}(\.\d{3})+|\d+ mil)"),
+               re.compile(r"\b(aprox\w*\.?|alrededor de|mas o menos)\s*(de\s*)?(gs\.?\s*\d|\d{1,3}(\.\d{3})+|\d+\s*mil\b)"),
+               re.compile(r"(gs\.?\s*\d[\d.]*|\d{1,3}(\.\d{3})+|\d+\s*mil)\s*(gs\.?\s*)?aprox\w*")],
+     "dio un rango o un monto aproximado",
+     "No des rangos ni aproximados: usá el número exacto del catálogo o de DATOS DE ENVÍO."),
+    ("cedula", [re.compile(r"\b(pasame|pasanos|me pasas|me pasarias|necesito|necesitamos|mandame|enviame|me das)\b[^.!?\n]{0,30}?"
+                           r"\b(cedula|c\.i\.|documento)\b")],
+     "le pidió la cédula", "No le pidas la cédula: para el envío alcanza con nombre, ciudad, dirección y teléfono."),
+]
+_GUARD_NOMBRES = {"plazo": "plazos", "guia": "guía", "agencia": "agencia", "despues": "«te escribo después»", "rango": "rangos",
+                  "cedula": "cédula", "precio": "precios"}
+_DATOS_VISTOS = contextvars.ContextVar("datos_vistos", default=())   # lo que devolvió [CONSULTAR_PRODUCTO] en esta respuesta
+_GUARD_ULTIMO = contextvars.ContextVar("guardian_ultimo", default=())
+_RE_MONTO = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d{3})+)(?![\d.])|(?<![\d.])(\d{2,4})\s*mil\b|gs\.?\s*(\d{4,7})(?![\d.])")
+_RE_GUARD_TROZOS = re.compile(r"\[(PEDIDO|INTERES|HUMANO|CANCELAR|CONFIRMADO)\].*?\[/\1\]|\[[A-Z_]+(?::[^\]]*)?\]", re.S)
+
+def _norm_guard(t):
+    """Minúsculas y sin tildes, pero CON los puntos y signos (el guardián los necesita: «150.000», «¿hoy o mañana?»)."""
+    t = "".join(c for c in unicodedata.normalize("NFD", str(t or "").lower()) if unicodedata.category(c) != "Mn")
+    return " ".join(t.split())
+
+def _montos(t):
+    """Los montos en guaraníes de un texto (150.000 · 150 mil · Gs 150000)."""
+    out = set()
+    for a, b, c in _RE_MONTO.findall(_norm_guard(t)):
+        v = int(a.replace(".", "")) if a else (int(b) * 1000 if b else int(c))
+        if 1000 <= v <= 20000000: out.add(v)
+    return out
+
+def _guard_visible(resp):
+    return _RE_GUARD_TROZOS.sub(" ", str(resp or ""))
+
+def _guard_montos_raros(visible, prompt, historial, texto, extra=""):
+    """Los montos que Fer dice y que no salen de ningún lado: valen los que aparecen en lo que Fer leyó (catálogo, envío,
+    pedidos, lo que dijo el cliente) y, para los precios de productos, por 2 a 5 unidades y con el envío sumado."""
+    dichos = _montos(visible)
+    if not dichos: return set()
+    permitidos = _montos(prompt) | _montos(texto) | _montos(extra)
+    for r, m in historial or []:
+        if r == "user": permitidos |= _montos(m)
+    try: envio = int(envio_interior_actual() or 0)
+    except Exception: envio = 0
+    precios = set(_montos(extra))
+    try: precios |= {int(_solo_numero(f.get("precio_gs"))) for f in catalogo_para_fer() if _solo_numero(f.get("precio_gs"))}
+    except Exception: pass
+    if envio: permitidos.add(envio)
+    for v in precios:
+        for k in range(1, 6):
+            permitidos.add(k * v)
+            if envio: permitidos.add(k * v + envio)
+    return {v for v in dichos if v not in permitidos}
+
+def _guard_problemas(visible, prompt, historial, texto, extra=""):
+    """[(regla, frase, qué hizo, cómo se arregla, montos raros)] de lo que Fer iba a mandar."""
+    t = _norm_guard(visible)
+    try: pol = _norm_guard(politica_envio() or "")
+    except Exception: pol = ""
+    probs = []
+    for clave, patrones, que, arreglo in _GUARD_REGLAS:
+        for patron in patrones:
+            m = patron.search(t)
+            if not m: continue
+            if pol and patron.search(pol): break                 # tu política de envío lo dice: Fer lo puede decir
+            if clave == "cedula" and "cedula" in _norm(texto): break   # la ofreció el cliente
+            probs.append((clave, m.group(0).strip(), que, arreglo, set())); break
+    raros = _guard_montos_raros(visible, prompt, historial, texto, extra)
+    if raros:
+        dichos = ", ".join("Gs. " + _gs(v) for v in sorted(raros)[:3])
+        probs.append(("precio", dichos, "dijo un monto que no está en el catálogo",
+                      "Usá solo precios exactos del CATÁLOGO DE HOY y de DATOS DE ENVÍO (podés sumar el envío o multiplicar por la "
+                      "cantidad): %s no es ningún precio real. Si comparás con otra cosa (el salón, otra tienda), hacelo sin "
+                      "inventar números." % dichos, raros))
+    return probs
+
+def _guard_quitar(resp, probs):
+    """Saca solo las frases que rompen una regla (las etiquetas no se tocan). "" si no queda nada para el cliente."""
+    claves = {p[0] for p in probs}
+    raros = set().union(*[p[4] for p in probs]) if probs else set()
+    def mala(oracion):
+        t = _norm_guard(oracion)
+        if any(c in claves and any(pt.search(t) for pt in pats) for c, pats, _, _ in _GUARD_REGLAS): return True
+        return bool(raros and (_montos(oracion) & raros))
+    trozos, pos = [], 0
+    for m in _RE_GUARD_TROZOS.finditer(resp):
+        trozos += [("txt", resp[pos:m.start()]), ("tag", m.group(0))]; pos = m.end()
+    trozos.append(("txt", resp[pos:]))
+    final = []
+    for tipo, s in trozos:
+        if tipo == "tag": final.append(s); continue
+        lineas = []
+        for linea in s.split("\n"):
+            oraciones = re.split(r"(?<=[.!?…])(?<![Gg][Ss]\.)\s+", linea)
+            lineas.append(" ".join(o for o in oraciones if o.strip() and not mala(o)))
+        final.append("\n".join(lineas))
+    out = "".join(final).strip()
+    return out if _guard_visible(out).strip() else ""
+
+def revisar_promesas(resp, historial, texto, prompt, contar=True):
+    """El guardián: la respuesta sin promesas que la tienda no cumple ni montos inventados."""
+    _GUARD_ULTIMO.set(())
+    try:
+        extra = " ".join(_DATOS_VISTOS.get() or ())
+        visible = _guard_visible(resp)
+        probs = _guard_problemas(visible, prompt, historial, texto, extra)
+        if not probs: return resp
+        print(">>> GUARDIÁN:", [(p[0], p[1]) for p in probs])
+        nota = ("\n\nCORRECCIÓN (no la menciones): ibas a responder «%s», pero %s. Respondé de nuevo al último mensaje del cliente, "
+                "corto y natural, sin eso. %s No uses [CONSULTAR_PRODUCTO]." %
+                (_dato_limpio(visible, 500), "; ".join("%s («%s»)" % (p[2], p[1]) for p in probs), " ".join(p[3] for p in probs)))
+        nueva = preguntar_a_gemini(historial, texto, prompt + nota)
+        nueva = re.sub(r"\[CONSULTAR_PRODUCTO:.*?\]", "", _normalizar_tags(nueva), flags=re.I | re.S).strip()
+        if not _guard_visible(nueva).strip() or "se me trabó" in nueva: nueva = resp
+        otra = _guard_problemas(_guard_visible(nueva), prompt, historial, texto, extra)
+        if otra: nueva = _guard_quitar(nueva, otra) or _guard_quitar(resp, probs) or nueva
+        if contar:
+            for p in probs: _dia_contar_campo("guardian", p[0])
+        _GUARD_ULTIMO.set(tuple((p[0], p[1]) for p in probs))
+        return nueva
+    except Exception as e:
+        print(">>> GUARDIÁN error:", e); return resp
 
 # ---------- Fer sabe los pedidos del cliente (así no deriva «¿ya salió mi pedido?» a una persona) ----------
 _RE_PREGUNTA_PEDIDO = re.compile(
@@ -1824,7 +2019,8 @@ def _bloque_checkout(sender):
 def _chk_dato(v):
     """Lo que Fer puso en [CONFIRMADO], sin los «<su nombre, si lo sabés>» que a veces copia tal cual."""
     v = str(v or "").strip()
-    return "" if ("<" in v or "si lo sab" in _norm(v) or "si la sab" in _norm(v) or _norm(v) in ("-", "?", "no se", "nose", "ninguno")) else v
+    return "" if (re.fullmatch(r"\s*<[^>]*>\s*", v) or "si lo sab" in _norm(v) or "si la sab" in _norm(v)
+                  or _norm(v) in ("-", "?", "no se", "nose", "ninguno")) else v
 
 def revisar_confirmado(sender, respuesta):
     """[CONFIRMADO]: el cliente confirmó su pedido en Zappy con el link. Queda anotado como cargado y te avisa."""
@@ -2441,10 +2637,13 @@ def atender(sender, msg):
     primera = not any(r == "bot" for r, _ in historial)
     if not primera: _fer_siguio(sender)                     # embudo: siguió la charla después de la respuesta de Fer
     guardar(sender, "user", texto)
-    prompt = (_prompt_venta() + _bloque_cierre_zappy() + _bloque_checkout(sender) + _bloque_pedidos_cliente(sender, texto) +
-              _ubicacion_al_pedido(sender, texto) + (_ab_primer_mensaje(sender) if primera else ""))
+    prompt = (_prompt_venta() + _bloque_leccion() + _bloque_cierre_zappy() + _bloque_checkout(sender) +
+              _bloque_pedidos_cliente(sender, texto) + _ubicacion_al_pedido(sender, texto) +
+              (_ab_primer_mensaje(sender) if primera else ""))
+    _DATOS_VISTOS.set(())
     resp = preguntar_a_gemini(historial, texto, prompt)
     resp = _normalizar_tags(revisar_producto(resp, historial, prompt))
+    resp = revisar_promesas(resp, historial, texto, prompt)
     resp = revisar_confirmado(sender, resp)
     resp = revisar_pedido(sender, resp)
     resp = revisar_interes(sender, resp)
@@ -5279,10 +5478,12 @@ def wa_probar(d: dict = Depends(_cuerpo), x_clave: str = Header(default="")):
         if isinstance(m, dict) and str(m.get("texto", "")).strip():
             historial.append(("user" if m.get("rol") == "user" else "bot", str(m.get("texto", ""))[:1500]))
     _CANAL.set("whatsapp"); _WA_VIA.set("waha")
-    prompt = _prompt_venta() + _bloque_cierre_zappy()
+    prompt = _prompt_venta() + _bloque_leccion() + _bloque_cierre_zappy()
+    _DATOS_VISTOS.set(())
     resp = preguntar_a_gemini(historial, mensaje, prompt)
     resp = _normalizar_tags(revisar_producto(resp, historial, prompt))
-    etiquetas = []
+    resp = revisar_promesas(resp, historial, mensaje, prompt, contar=False)
+    etiquetas = [{"tipo": "guardian", "detalle": "%s («%s»)" % (_GUARD_NOMBRES.get(c, c), f)} for c, f in (_GUARD_ULTIMO.get() or ())]
     if re.search(r"\[PEDIDO\].*?\[/PEDIDO\]", resp, re.DOTALL):
         p = _parsear(resp)
         total = f"{total_con_envio(p['precio'], p['ciudad']):,}".replace(",", ".")
@@ -6223,7 +6424,8 @@ WA_HTML = r"""<!doctype html>
 
   // ---------- probar a Fer ----------
   var ICONOS = { pedido: '🛍️ Pedido detectado (en la prueba no se guarda): ', media: '📸 ', interes: '👀 Te avisaría por Telegram: ', humano: '🙋 Pediría una persona: ',
-                 cancelar: '❌ Te avisaría que quiere cancelar: ', confirmado: '✅ Anotaría el pedido confirmado en Zappy: ' };
+                 cancelar: '❌ Te avisaría que quiere cancelar: ', confirmado: '✅ Anotaría el pedido confirmado en Zappy: ',
+                 guardian: '🛡️ Corregí antes de mandar: ' };
   function burbuja(rol, html) {
     var chat = $('#probarChat');
     var vacio = chat.querySelector('.vacio'); if (vacio) vacio.remove();
@@ -8426,6 +8628,57 @@ def _dia_contar(que, n=1):
     except Exception as e:
         print(">>> DÍA contar:", e)
 
+_LECCIONES = {
+    "precio": "varios se frenaron por el PRECIO. Mostrá el valor antes del número (qué le resuelve, cuánto le costaría la "
+              "alternativa) y, si dice «caro», ofrecé UNA opción más barata del catálogo con su precio.",
+    "envio": "varios se frenaron por el ENVÍO. Apenas sepas la ciudad, decí el costo exacto del envío (DATOS DE ENVÍO) junto con "
+             "el precio, sin esperar a que lo pregunte.",
+    "desconfianza": "varios desconfiaron. Remarcá que paga recién cuando lo recibe en sus manos y no arriesga nada; mandá fotos "
+                    "reales del producto si las tiene.",
+    "se_enfrio": "varios dejaron de responder. Mensajes más cortos y terminá SIEMPRE con una pregunta fácil (sí/no, o elegir "
+                 "entre dos opciones).",
+    "otro_producto": "varios buscaban otro modelo o color. Preguntá exactamente qué buscan, ofrecé lo más parecido del catálogo y, "
+                     "si no hay, anotalo con [INTERES].",
+    "fer_fallo": "Fer no entendió algunas preguntas. Si no entendés lo que te piden, preguntá corto qué quisieron decir en vez "
+                 "de adivinar.",
+}
+_LECCION_CACHE = {}
+
+def leccion_semana():
+    """{"motivo", "txt", "cuantos", "charlas"} del motivo que más ventas hizo perder en los últimos días (de «Por qué no
+    compraron»), o None si no hay uno claro (al menos 2 charlas y 3 de cada 10)."""
+    n = N()
+    g = _LECCION_CACHE.get(n.id)
+    if g and time.time() - g[0] < 600: return g[1]
+    mejor = None
+    for dias in (3, 1):
+        a = _gan_leer("gan:perdidas:%s:%d" % (n.id, dias))
+        if not isinstance(a, dict) or not a.get("motivos") or time.time() - float(a.get("ts") or 0) > 4 * 86400: continue
+        charlas = max(1, int(_solo_numero(a.get("charlas")) or 0))
+        for m in a["motivos"]:
+            if not isinstance(m, dict) or m.get("motivo") not in _LECCIONES: continue
+            c = int(_solo_numero(m.get("cuantos")) or 0)
+            if c >= 2 and c * 10 >= charlas * 3 and (not mejor or c > mejor["cuantos"]):
+                mejor = {"motivo": m["motivo"], "txt": _PERDIDA_MOTIVOS[m["motivo"]][2], "cuantos": c, "charlas": charlas}
+        if mejor: break
+    _LECCION_CACHE[n.id] = (time.time(), mejor)
+    return mejor
+
+def _bloque_leccion():
+    if not N().principal: return ""
+    try: l = leccion_semana()
+    except Exception as e:
+        print(">>> LECCIÓN:", e); return ""
+    return ("\n\nLECCIÓN DE ESTOS DÍAS (de tus charlas reales sin venta): " + _LECCIONES[l["motivo"]]) if l else ""
+
+def _dia_contar_campo(que, campo, n=1):
+    """Un contador del día con detalle (por ejemplo, qué corrigió el guardián)."""
+    try:
+        k = _dia_k(que)
+        _upstash_varios([["HINCRBY", k, str(campo), str(int(n))], ["EXPIRE", k, str(40 * 86400)]])
+    except Exception as e:
+        print(">>> DÍA contar:", e)
+
 def _fer_siguio(sender):
     """El cliente volvió a escribir después de una respuesta de Fer: siguió la charla (embudo y prueba del primer mensaje)."""
     try:
@@ -8970,13 +9223,16 @@ def fer_embudo(dias=7):
     for f in fechas:
         cmds += [["SMEMBERS", _dia_k("gente", f)], ["SMEMBERS", _dia_k("siguen", f)], ["LRANGE", _dia_k("pedidos", f), "0", "-1"],
                  ["GET", _dia_k("humano", f)], ["GET", _dia_k("cancelaciones", f)], ["GET", _dia_k("links", f)],
-                 ["GET", _dia_k("confirmados", f)], ["GET", _dia_k("sin_confirmar", f)]]
-    por = 8
+                 ["GET", _dia_k("confirmados", f)], ["GET", _dia_k("sin_confirmar", f)], ["HGETALL", _dia_k("guardian", f)]]
+    por = 9
     res = _upstash_varios(cmds) or [None] * len(cmds)
     gente, siguen, pidieron = set(), set(), set()
     humano = cancel = links = confirmados = sin_conf = 0
+    guardian = {}
     for k in range(len(fechas)):
-        g, s, pe, hu, ca, li, co, sc = (res[por * k:por * k + por] + [None] * por)[:por]
+        g, s, pe, hu, ca, li, co, sc, gu = (res[por * k:por * k + por] + [None] * por)[:por]
+        gu = gu or []
+        for j in range(0, len(gu) - 1, 2): guardian[str(gu[j])] = guardian.get(str(gu[j]), 0) + int(gu[j + 1] or 0)
         gente |= {str(x) for x in (g or [])}
         siguen |= {str(x) for x in (s or [])}
         for fila in pe or []:
@@ -8992,7 +9248,9 @@ def fer_embudo(dias=7):
         pass
     e = {"dias": len(fechas), "escribieron": len(gente), "siguieron": len(siguen & gente) or len(siguen),
          "pidieron": len(pidieron), "entregados": entregados, "humano": humano, "cancelaciones": cancel, "caida": "",
-         "cierre_zappy": cierre_zappy_activo(), "links": links, "confirmados": confirmados, "sin_confirmar": sin_conf}
+         "cierre_zappy": cierre_zappy_activo(), "links": links, "confirmados": confirmados, "sin_confirmar": sin_conf,
+         "guardian": [{"regla": r, "nombre": _GUARD_NOMBRES.get(r, r), "veces": v} for r, v in sorted(guardian.items(), key=lambda x: -x[1])],
+         "leccion": leccion_semana()}
     if e["escribieron"] >= 5:
         etapas = [("siguieron", e["siguieron"] / float(e["escribieron"]),
                    "Muchos no contestan después del primer mensaje de Fer: la prueba de abajo busca la mejor forma de arrancar "
@@ -10458,6 +10716,11 @@ GAN_HTML = r"""<!doctype html>
       ' · ✅ ' + (e.confirmados || 0) + ' confirmado' + (e.confirmados === 1 ? '' : 's') + (e.sin_confirmar ? ' · ⏳ ' + e.sin_confirmar + ' sin confirmar' : '') +
       '.' : 'todavía no mandó ningún link esta semana.') + ' Los confirmados no los cargás vos.</p>';
     else if (e.cierre_zappy === false) html += '<p class="suave">📝 Cierre: Fer toma los datos y vos cargás en Zappy. Si querés que el cliente confirme solo, prendé «Fer cierra con el link de Zappy» en Ajustes.</p>';
+    var gu = e.guardian || [], gt = gu.reduce(function (t, x) { return t + x.veces; }, 0);
+    if (gt) html += '<p class="suave">🛡️ Fer se corrigió ' + gt + (gt === 1 ? ' vez' : ' veces') + ' antes de mandar (' +
+      gu.map(function (x) { return esc(x.nombre) + ' ' + x.veces; }).join(' · ') + '): eran promesas o precios que la tienda no cumple.</p>';
+    if (e.leccion) html += '<p class="consejo">🧠 Fer está corrigiendo esto: ' + esc(e.leccion.txt) + ' (' + e.leccion.cuantos + ' de ' + e.leccion.charlas +
+      ' charlas sin venta se fueron por eso).</p>';
     var ab = d.ab || { estilos: [] };
     html += '<h3>🧪 Prueba del primer mensaje</h3><p class="suave">Fer arranca la charla de dos formas y mide con cuál la gente sigue hablando y compra.</p>';
     html += '<table class="ab"><tr><th>Estilo</th><th>Charlas</th><th>Siguieron</th><th>Pidieron</th></tr>' + ab.estilos.map(function (f) {
